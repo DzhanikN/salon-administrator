@@ -16,6 +16,7 @@ from app.modules.access.security import (
     Failure, clock, digest, dummy_hash, hasher, matches, throttle,
 )
 from app.modules.audit.models import OwnerEvent
+from app.modules.calendar.service import recheck_zones
 from app.modules.companies.api import CompanyNotFound, Error, Tenant, tenant_context
 from app.modules.companies.registration import settings
 from app.modules.delivery.email import Email
@@ -177,9 +178,11 @@ def get_settings(owner: Owner = Depends(authenticated)) -> SettingsView:
 def edit_settings(body: SettingsPatch, owner: Owner = Depends(authenticated)) -> SettingsView:
     changes = body.model_dump(exclude_unset=True)
     if not changes or any(changes.get(key, True) is None
-                          for key in ("timezone", "name", "manual_confirmation")):
+                          for key in ("timezone", "name", "manual_confirmation", "slot_step_minutes")):
         raise Failure(422, "invalid_input")
     tenant = owner.tenant
     profile = settings(tenant.session, tenant.company_id, changes)
+    if "timezone" in changes:
+        recheck_zones(tenant)
     event(tenant, owner.member, "settings_changed")
     return SettingsView.model_validate(profile, from_attributes=True)

@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.modules.access.api import Owner, event
 from app.modules.access.security import Failure, clock, digest
+from app.modules.calendar.service import check_detach, lock_settings, recheck_zones
 from app.modules.catalog.models import Branch, Offering, Service, Staff, StaffBranch
 from app.modules.catalog.queries import detail
 from app.modules.companies.api import Tenant
@@ -55,6 +56,7 @@ def set_branches(tenant: Tenant, staff: Staff, branch_ids: list[UUID]) -> bool:
         else:
             db.add(StaffBranch(company_id=tenant.company_id, staff_id=staff.id, branch_id=key))
     removed = current - requested
+    check_detach(tenant, staff.id, removed)
     if removed and db.scalar(select(Offering.id).where(
         Offering.company_id == tenant.company_id, Offering.staff_id == staff.id,
         Offering.branch_id.in_(removed), Offering.active,
@@ -103,6 +105,9 @@ def create(owner: Owner, model, body, key: UUID | None):
 
 def change(owner: Owner, model, item_id: UUID, changes: dict):
     tenant = owner.tenant
+    zone_change = model is Branch and "timezone" in changes
+    if zone_change:
+        lock_settings(tenant, exclusive=True)
     item = find(tenant, model, item_id)
     required = {"active", "name", "address", "branch_ids", "base_price_kopecks", "duration_minutes"}
     if not changes or any(changes[k] is None for k in required & changes.keys()):
@@ -118,4 +123,6 @@ def change(owner: Owner, model, item_id: UUID, changes: dict):
         setattr(item, name, value)
     if links_changed or tenant.session.is_modified(item):
         save(owner, item, "updated")
+        if zone_change:
+            recheck_zones(tenant, item_id)
     return detail(tenant, model, item.id)

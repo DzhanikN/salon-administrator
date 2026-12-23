@@ -1,0 +1,199 @@
+from collections import defaultdict
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, delete, func, or_, select
+
+from app.modules.access.security import Failure, clock
+from app.modules.calendar.models import CalendarRule as Rule
+from app.modules.calendar.schemas import ExceptionInput, ExceptionView, Schedule, Shift, Slot
+from app.modules.calendar.windows import DAY, UTC, slots, windows
+from app.modules.catalog.models import Branch, Staff, StaffBranch
+from app.modules.catalog.queries import offerings
+from app.modules.companies.api import Tenant
+from app.modules.companies.models import CompanyProfile
+
+MAX_RANGE = timedelta(days=31)
+
+
+def lock_calendar(tenant: Tenant, staff_id: UUID) -> Staff:
+    """Shared write protocol for schedules and future bookings, until transaction end."""
+    staff = tenant.session.scalar(select(Staff).where(
+        Staff.company_id == tenant.company_id, Staff.id == staff_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if not staff:
+        raise Failure(404, "not_found")
+    return staff
+
+
+def lock_settings(tenant: Tenant, *, exclusive: bool = False) -> None:
+    tenant.session.execute(select(CompanyProfile.company_id).where(
+        CompanyProfile.company_id == tenant.company_id,
+    ).with_for_update(read=not exclusive))
+
+
+def staff_rules(tenant: Tenant, staff_id: UUID):
+    return select(Rule).where(Rule.company_id == tenant.company_id, Rule.staff_id == staff_id)
+
+
+def get_schedule(tenant: Tenant, staff_id: UUID) -> Schedule:
+    if not tenant.session.get(Staff, (tenant.company_id, staff_id)):
+        raise Failure(404, "not_found")
+    rules = tenant.session.scalars(staff_rules(tenant, staff_id).order_by(
+        Rule.valid_from, Rule.branch_id, Rule.weekday, Rule.local_start, Rule.id,
+    )).all()
+    return Schedule(
+        shifts=[Shift.model_validate(r) for r in rules if r.kind == "regular"],
+        exceptions=[ExceptionView.model_validate(r) for r in rules if r.kind != "regular"],
+    )
+
+
+def check_links(tenant: Tenant, staff_id: UUID, branch_ids: set[UUID]) -> None:
+    if not branch_ids:
+        return
+    valid = tenant.session.scalars(select(StaffBranch.branch_id).join(Branch, and_(
+        Branch.company_id == StaffBranch.company_id, Branch.id == StaffBranch.branch_id,
+    )).where(StaffBranch.company_id == tenant.company_id, StaffBranch.staff_id == staff_id,
+             StaffBranch.active, Branch.active, StaffBranch.branch_id.in_(branch_ids)))
+    if set(valid) != branch_ids:
+        raise Failure(404, "not_found")
+
+
+def check_conflicts(tenant: Tenant, staff_id: UUID) -> None:
+    db = tenant.session
+    by_branch = defaultdict(list)
+    global_absences = []
+    occurrences = 0
+    for rule in db.scalars(staff_rules(tenant, staff_id)):
+        if rule.branch_id is None:
+            global_absences.append(rule)
+        else:
+            by_branch[rule.branch_id].append(rule)
+        if rule.kind == "regular":
+            occurrences += (rule.valid_until - rule.valid_from).days // 7 + 1
+        elif rule.kind == "extra":
+            occurrences += 1
+    # Keep conflict validation bounded without imposing a latest bookable date.
+    if occurrences > 50000:
+        raise Failure(422, "schedule_too_large")
+    if len(by_branch) < 2:
+        return
+    zones = db.execute(select(
+        Branch.id, func.coalesce(Branch.timezone, CompanyProfile.timezone),
+    ).join(CompanyProfile, CompanyProfile.company_id == Branch.company_id).where(
+        Branch.company_id == tenant.company_id, Branch.id.in_(by_branch),
+    ))
+    intervals = []
+    for branch_id, zone in zones:
+        intervals.extend(windows(by_branch[branch_id] + global_absences, branch_id, ZoneInfo(zone)))
+    # Windows from a single branch have already been merged.
+    intervals.sort()
+    for previous, following in zip(intervals, intervals[1:]):
+        if following[0] < previous[1]:
+            raise Failure(409, "calendar_conflict")
+
+
+def recheck_zones(tenant: Tenant, branch_id: UUID | None = None) -> None:
+    """The caller holds the exclusive company settings lock."""
+    query = select(Rule.staff_id).where(Rule.company_id == tenant.company_id)
+    if branch_id is not None:
+        query = query.where(Rule.branch_id == branch_id)
+    for staff_id in tenant.session.scalars(query.distinct().order_by(Rule.staff_id)).all():
+        lock_calendar(tenant, staff_id)
+        check_conflicts(tenant, staff_id)
+
+
+def check_detach(tenant: Tenant, staff_id: UUID, branches: set[UUID]) -> None:
+    if branches and tenant.session.scalar(staff_rules(tenant, staff_id).where(
+        Rule.branch_id.in_(branches),
+    ).limit(1)):
+        raise Failure(409, "branch_in_use")
+
+
+def replace_shifts(tenant: Tenant, staff_id: UUID, shifts: list[Shift]) -> tuple[Schedule, bool]:
+    lock_settings(tenant)
+    lock_calendar(tenant, staff_id)
+    check_links(tenant, staff_id, {s.branch_id for s in shifts})
+    current = get_schedule(tenant, staff_id)
+    if sorted(s.model_dump_json() for s in current.shifts) == sorted(s.model_dump_json() for s in shifts):
+        return current, False
+    db = tenant.session
+    db.execute(delete(Rule).where(Rule.company_id == tenant.company_id,
+                                  Rule.staff_id == staff_id, Rule.kind == "regular"))
+    for shift in shifts:
+        db.add(Rule(company_id=tenant.company_id, staff_id=staff_id, kind="regular",
+                    **shift.model_dump()))
+    check_conflicts(tenant, staff_id)
+    return get_schedule(tenant, staff_id), True
+
+
+def put_exception(tenant: Tenant, staff_id: UUID, body: ExceptionInput,
+                  exception_id: UUID | None = None, key: UUID | None = None) -> tuple[ExceptionView, bool]:
+    lock_settings(tenant)
+    lock_calendar(tenant, staff_id)
+    db = tenant.session
+    if body.branch_id:
+        check_links(tenant, staff_id, {body.branch_id})
+    rule_id = exception_id or (uuid5(staff_id, str(key)) if key else uuid4())
+    rule = db.scalar(staff_rules(tenant, staff_id).where(Rule.id == rule_id, Rule.kind != "regular"))
+    if exception_id is not None:
+        if not rule:
+            raise Failure(404, "not_found")
+        if ExceptionInput.model_validate(rule) == body:
+            return ExceptionView.model_validate(rule), False
+        for field, value in body.model_dump().items():
+            setattr(rule, field, value)
+    elif rule:
+        if ExceptionInput.model_validate(rule) != body:
+            raise Failure(409, "idempotency_mismatch")
+        return ExceptionView.model_validate(rule), False
+    else:
+        rule = Rule(company_id=tenant.company_id, staff_id=staff_id, id=rule_id, **body.model_dump())
+        db.add(rule)
+    check_conflicts(tenant, staff_id)
+    return ExceptionView.model_validate(rule), True
+
+
+def remove_exception(tenant: Tenant, staff_id: UUID, exception_id: UUID) -> None:
+    lock_settings(tenant)
+    lock_calendar(tenant, staff_id)
+    result = tenant.session.execute(delete(Rule).where(
+        Rule.company_id == tenant.company_id, Rule.staff_id == staff_id,
+        Rule.id == exception_id, Rule.kind != "regular",
+    ))
+    if not result.rowcount:
+        raise Failure(404, "not_found")
+    check_conflicts(tenant, staff_id)
+
+
+def available_slots(tenant: Tenant, branch_id: UUID, staff_id: UUID, service_id: UUID,
+                    starts_at: datetime, ends_at: datetime) -> list[Slot]:
+    if any(not (1 < t.year < 9999) or t.tzinfo is None for t in (starts_at, ends_at)):
+        raise Failure(422, "invalid_range")
+    start, end = starts_at.astimezone(UTC), ends_at.astimezone(UTC)
+    if end <= start or end - start > MAX_RANGE:
+        raise Failure(422, "invalid_range")
+
+    # Read the active assignment and all relevant rules from one PostgreSQL snapshot.
+    match = offerings(tenant, True, branch_id, service_id, staff_id).subquery()
+    query = select(
+        match.c.duration_minutes, CompanyProfile.slot_step_minutes,
+        func.coalesce(Branch.timezone, CompanyProfile.timezone), Rule,
+    ).select_from(match).join(Branch, and_(
+        Branch.id == match.c.branch_id, Branch.company_id == tenant.company_id,
+    )).join(CompanyProfile, CompanyProfile.company_id == Branch.company_id).outerjoin(Rule, and_(
+        Rule.company_id == tenant.company_id, Rule.staff_id == match.c.staff_id,
+        or_(Rule.branch_id == branch_id, Rule.branch_id.is_(None)),
+        Rule.valid_from <= end.date() + DAY, Rule.valid_until >= start.date() - 2 * DAY,
+    ))
+    rows = tenant.session.execute(query).all()
+    if not rows:
+        raise Failure(404, "not_found")
+    duration, step, name, _ = rows[0]
+    zone = ZoneInfo(name)
+    work = windows([row[3] for row in rows if row[3] is not None], branch_id, zone,
+                   start.astimezone(zone).date() - DAY, end.astimezone(zone).date())
+    earliest = max(start, clock(tenant.session))
+    return [Slot(starts_at=a, ends_at=b, timezone=name)
+            for a, b in slots(work, zone, step, duration, earliest, end)]

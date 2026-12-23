@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, ForeignKey, String
+from sqlalchemy import CheckConstraint, ForeignKey, String, text
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from app.core.database import Base
@@ -29,6 +29,7 @@ class Company(Base):
 
 class CompanyProfile(Base):
     __tablename__ = "company_profile"
+    __table_args__ = (CheckConstraint("slot_step_minutes BETWEEN 1 AND 1440"),)
 
     company_id: Mapped[UUID] = mapped_column(ForeignKey("company.id"), primary_key=True)
     name: Mapped[str]
@@ -39,3 +40,4 @@ class CompanyProfile(Base):
     public_phone: Mapped[str | None]
     timezone: Mapped[str]
     manual_confirmation: Mapped[bool] = mapped_column(default=False)
+    slot_step_minutes: Mapped[int] = mapped_column(server_default=text("15"))
