@@ -69,7 +69,7 @@ jobs:
         shell: bash
         run: |
           python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" | tee "$RUNNER_TEMP/pytest.log"
-          python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml"
+          python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml" "$RUNNER_TEMP/pytest.log"
           summary=$(tail -n 1 "$RUNNER_TEMP/pytest.log" | tr -d '=')
           echo "::notice title=pytest::$summary"
 

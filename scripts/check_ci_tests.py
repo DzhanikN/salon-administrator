@@ -1,6 +1,8 @@
 """Fail CI on skips, including a run without the PostgreSQL suites."""
 
+import re
 import sys
+from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
@@ -8,6 +10,16 @@ REQUIRED = {
     "test_rls_read_update_and_no_context",
     "test_confirm_atomic_replay_and_hashes",
 }
+
+
+def report_warnings(log: Path) -> None:
+    # Не переносим в публичные аннотации произвольный текст из журнала.
+    pattern = re.compile(r"([\w./-]+\.py:\d+): (\w*Warning):")
+    for line in log.read_text(encoding="utf-8").splitlines():
+        match = pattern.search(line.strip().replace("\\", "/"))
+        if match:
+            location = match[1].split("site-packages/")[-1]
+            print(f"::warning title=pytest::{match[2]} in {location}")
 
 
 def main(path: str) -> None:
@@ -21,4 +33,6 @@ def main(path: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        report_warnings(Path(sys.argv[2]))
     main(sys.argv[1])
