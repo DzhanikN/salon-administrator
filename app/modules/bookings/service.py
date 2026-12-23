@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from app.modules.access.api import Owner
 from app.modules.access.security import Failure, clock, digest
 from app.modules.bookings.models import Appointment, Result
-from app.modules.bookings.state import Create, View, expire, expire_due, overdue, record
+from app.modules.bookings.state import Create, Reschedule, View, expire, expire_due, overdue, record
 from app.modules.calendar.service import MAX_RANGE, available_slots, lock_calendar, lock_settings
 from app.modules.catalog.queries import offerings
 from app.modules.clients.models import Guest
@@ -76,8 +76,12 @@ def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
         confirmation_deadline=min(body.starts_at, now + timedelta(hours=2)) if manual else None,
     )
     db.add(visit)
+    return persist(tenant, result, visit, "created", now, guest.client_id)
+
+
+def persist(tenant, result, visit, action, now, subject):
     try:
-        view = record(tenant, visit, "created", now, guest.client_id)
+        view = record(tenant, visit, action, now, subject)
     except IntegrityError as exc:
         if exc.orig.diag.constraint_name == "appointment_overlap":
             raise Failure(409, "slot_taken") from None
@@ -88,7 +92,7 @@ def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
 def get(tenant: Tenant, guest: Guest, visit_id: UUID) -> View:
     visit = tenant.session.scalar(select(Appointment).where(
         Appointment.company_id == tenant.company_id, Appointment.id == visit_id,
-        Appointment.client_id == guest.client_id, Appointment.guest_digest == guest.digest,
+        Appointment.client_id == guest.client_id,
     ))
     if not visit:
         raise Failure(404, "not_found")
@@ -98,32 +102,103 @@ def get(tenant: Tenant, guest: Guest, visit_id: UUID) -> View:
     return view
 
 
-def confirm(owner: Owner, visit_id: UUID, version: int, key: UUID) -> View | None:
-    tenant = owner.tenant
+def reschedule_slot(tenant, visit, start):
     db = tenant.session
-    result = command(tenant, owner.member.id, "confirm", key, f"{visit_id}:{version}",
-                     owner.login.expires_at)
+    offer = offerings(tenant, True, visit.branch_id, visit.service_id, visit.staff_id)
+    if not db.execute(offer.with_for_update(read=True)).one_or_none():
+        raise Failure(404, "not_found")
+    end = start + timedelta(minutes=visit.duration_minutes)
+    if not available_slots(tenant, visit.branch_id, visit.staff_id, visit.service_id,
+                           start, end, moving=visit):
+        raise Failure(409, "slot_taken")
+    return end
+
+
+def change(tenant: Tenant, actor: Guest | Owner, visit_id: UUID, version: int,
+           key: UUID, operation: str, body: Reschedule | None = None) -> View | None:
+    db = tenant.session
+    guest = isinstance(actor, Guest)
+    company_id = actor.company_id if guest else actor.member.company_id
+    if company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    if guest and operation not in ("cancel", "reschedule"):
+        raise Failure(403, "forbidden")
+    subject = actor.client_id if guest else actor.member.id
+    expires = actor.expires_at if guest else actor.login.expires_at
+    payload = f"{visit_id}:{version}"
+    if body:
+        payload += ":" + body.model_dump_json()
+    result = command(tenant, subject, operation, key, payload, expires)
     if result.response:
         return View.model_validate(result.response)
-    staff_id = db.scalar(select(Appointment.staff_id).where(
-        Appointment.company_id == tenant.company_id, Appointment.id == visit_id))
+
+    query = select(Appointment).where(Appointment.company_id == tenant.company_id,
+                                      Appointment.id == visit_id)
+    if guest:
+        query = query.where(Appointment.client_id == subject)
+    staff_id = db.scalar(query.with_only_columns(Appointment.staff_id))
     if not staff_id:
         raise Failure(404, "not_found")
+    lock_settings(tenant)
     lock_calendar(tenant, staff_id)
-    visit = db.get(Appointment, (tenant.company_id, visit_id), with_for_update=True)
+    visit = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    if not visit:
+        raise Failure(404, "not_found")
+    profile = db.get(CompanyProfile, tenant.company_id)
     now = clock(db)
-    if now >= owner.login.expires_at:
+    if now >= expires:
         raise Failure(401, "invalid_session")
     if expire(tenant, visit, now) or visit.status == "expired":
         return None  # Зафиксировать истечение даже при ответе 409.
     if visit.version != version:
         raise Failure(412, "version_mismatch")
-    if visit.status != "pending":
+    if operation == "cancel" and visit.status == "cancelled":
+        return save(tenant, result, View.model_validate(visit, from_attributes=True))
+    if visit.status not in ("pending", "confirmed"):
         raise Failure(409, "invalid_transition")
-    visit.status = "confirmed"
-    visit.confirmation_deadline = None
+
+    if operation in ("cancel", "reschedule"):
+        cutoff = timedelta(minutes=profile.client_cutoff_minutes if guest else 0)
+        if visit.starts_at - now <= cutoff:
+            raise Failure(409, "change_deadline")
+        if operation == "cancel":
+            action = visit.status = "cancelled"
+        else:
+            start = body.starts_at
+            if start == visit.starts_at:
+                raise Failure(409, "unchanged_start")
+            if not trial_status(db, tenant.company_id, now)[1]:
+                raise Failure(403, "trial_expired")
+            end = reschedule_slot(tenant, visit, start)
+            now = clock(db)
+            if now >= expires:
+                raise Failure(401, "invalid_session")
+            if expire(tenant, visit, now):
+                return None
+            if visit.starts_at - now <= cutoff:
+                raise Failure(409, "change_deadline")
+            if not trial_status(db, tenant.company_id, now)[1]:
+                raise Failure(403, "trial_expired")
+            if start <= now:
+                raise Failure(409, "slot_taken")
+            expire_due(tenant, staff_id, now)
+            visit.starts_at, visit.ends_at = start, end
+            visit.status = "pending" if profile.manual_confirmation else "confirmed"
+            action = "rescheduled"
+    elif operation == "confirm" and visit.status == "pending":
+        action = visit.status = "confirmed"
+    elif operation == "complete" and visit.status == "confirmed" and now >= visit.ends_at:
+        action = visit.status = "completed"
+    elif operation == "no_show" and visit.status == "confirmed" and now >= visit.starts_at:
+        action = visit.status = "no_show"
+    else:
+        raise Failure(409, "invalid_transition")
+
+    visit.waiting_since = now if visit.status == "pending" else None
+    visit.confirmation_deadline = (min(visit.starts_at, now + timedelta(hours=2))
+                                   if visit.waiting_since else None)
     visit.version += 1
-    return save(tenant, result, record(tenant, visit, "confirmed", now, owner.member.id))
+    return persist(tenant, result, visit, action, now, subject)
 
 
 def release(tenant: Tenant, visit_id: UUID, version: int) -> bool:

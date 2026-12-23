@@ -32,6 +32,7 @@ class Appointment(Base):
     starts_at: Mapped[datetime] = mapped_column(timestamp)
     ends_at: Mapped[datetime] = mapped_column(timestamp)
     created_at: Mapped[datetime] = mapped_column(timestamp)
+    waiting_since: Mapped[datetime | None] = mapped_column(timestamp)
     confirmation_deadline: Mapped[datetime | None] = mapped_column(timestamp)
     price_kopecks: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str]

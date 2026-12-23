@@ -178,7 +178,8 @@ def get_settings(owner: Owner = Depends(authenticated)) -> SettingsView:
 def edit_settings(body: SettingsPatch, owner: Owner = Depends(authenticated)) -> SettingsView:
     changes = body.model_dump(exclude_unset=True)
     if not changes or any(changes.get(key, True) is None
-                          for key in ("timezone", "name", "manual_confirmation", "slot_step_minutes")):
+                          for key in ("timezone", "name", "manual_confirmation", "slot_step_minutes",
+                                      "client_cutoff_minutes")):
         raise Failure(422, "invalid_input")
     tenant = owner.tenant
     profile = settings(tenant.session, tenant.company_id, changes)

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, delete, func, or_, select
 
 from app.modules.access.security import Failure, clock
+from app.modules.bookings.models import Appointment
 from app.modules.bookings.state import expire_due, occupied
 from app.modules.calendar.models import CalendarRule as Rule
 from app.modules.calendar.schemas import ExceptionInput, ExceptionView, Schedule, Shift, Slot
@@ -178,7 +179,8 @@ def remove_exception(tenant: Tenant, staff_id: UUID, exception_id: UUID) -> None
 
 
 def available_slots(tenant: Tenant, branch_id: UUID, staff_id: UUID, service_id: UUID,
-                    starts_at: datetime, ends_at: datetime) -> list[Slot]:
+                    starts_at: datetime, ends_at: datetime, *,
+                    moving: Appointment | None = None) -> list[Slot]:
     if any(not (1 < t.year < 9999) or t.tzinfo is None for t in (starts_at, ends_at)):
         raise Failure(422, "invalid_range")
     start, end = starts_at.astimezone(UTC), ends_at.astimezone(UTC)
@@ -205,6 +207,9 @@ def available_slots(tenant: Tenant, branch_id: UUID, staff_id: UUID, service_id:
     work = windows([row[3] for row in rows if row[3] is not None], branch_id, zone,
                    start.astimezone(zone).date() - DAY, end.astimezone(zone).date())
     busy = occupied(tenant, staff_id, start, end)
+    if moving is not None:
+        duration = moving.duration_minutes
+        busy = [v for v in busy if v.id != moving.id]
     work = list(subtract(work, [(v.starts_at, v.ends_at) for v in busy]))
     earliest = max(start, clock(tenant.session))
     return [Slot(starts_at=a, ends_at=b, timezone=name)

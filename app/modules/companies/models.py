@@ -40,4 +40,5 @@ class CompanyProfile(Base):
     public_phone: Mapped[str | None]
     timezone: Mapped[str]
     manual_confirmation: Mapped[bool] = mapped_column(default=False)
+    client_cutoff_minutes: Mapped[int] = mapped_column(server_default=text("120"))
     slot_step_minutes: Mapped[int] = mapped_column(server_default=text("15"))

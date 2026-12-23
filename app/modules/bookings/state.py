@@ -1,9 +1,9 @@
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator
 from sqlalchemy import or_, select
 
 from app.modules.access.schemas import Body
@@ -13,27 +13,32 @@ from app.modules.calendar.windows import UTC
 from app.modules.companies.api import Tenant
 
 
+def require_string(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value
+    ):
+        raise ValueError("RFC 3339 required")
+    return value
+
+
+def normalize(value):
+    if not 1 < value.year < 9999:
+        raise ValueError("Invalid date")
+    return value.astimezone(UTC)
+
+
+Start = Annotated[AwareDatetime, BeforeValidator(require_string), AfterValidator(normalize)]
+
+
+class Reschedule(Body):
+    starts_at: Start
+
+
 class Create(Body):
     branch_id: UUID
     staff_id: UUID
     service_id: UUID
-    starts_at: AwareDatetime
-
-    @field_validator("starts_at", mode="before")
-    @classmethod
-    def require_string(cls, value):
-        if not isinstance(value, str) or not re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value
-        ):
-            raise ValueError("RFC 3339 required")
-        return value
-
-    @field_validator("starts_at")
-    @classmethod
-    def normalize(cls, value):
-        if not 1 < value.year < 9999:
-            raise ValueError("Invalid date")
-        return value.astimezone(UTC)
+    starts_at: Start
 
 
 class View(BaseModel):
@@ -45,7 +50,7 @@ class View(BaseModel):
     ends_at: datetime
     created_at: datetime
     confirmation_deadline: datetime | None
-    status: Literal["pending", "confirmed", "expired"]
+    status: Literal["pending", "confirmed", "expired", "completed", "cancelled", "no_show"]
     version: int
     duration_minutes: int
     price_kopecks: int

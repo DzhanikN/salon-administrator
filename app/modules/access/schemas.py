@@ -74,9 +74,11 @@ class CurrentUser(BaseModel):
 class SettingsView(Profile):
     manual_confirmation: bool
     slot_step_minutes: int
+    client_cutoff_minutes: int
 
 
 class SettingsPatch(Body):
+    client_cutoff_minutes: int | None = Field(default=None, strict=True, ge=0, le=2147483647)
     slot_step_minutes: int | None = Field(default=None, strict=True, ge=1, le=1440)
     name: str | None = Field(default=None, min_length=1, max_length=150, pattern=r"\S")
     timezone: str | None = Field(default=None, max_length=100)
