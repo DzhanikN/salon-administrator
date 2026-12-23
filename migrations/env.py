@@ -1,9 +1,10 @@
 from alembic import context
 
-from app.core.config import Settings
+from app.core.migration_config import migration_settings
 from app.core.database import Base, build_engine
+from app.modules.companies import models  # noqa: F401
 
-settings = Settings()
+settings = migration_settings()
 metadata = Base.metadata
 
 if context.is_offline_mode():
@@ -11,7 +12,7 @@ if context.is_offline_mode():
     with context.begin_transaction():
         context.run_migrations()
 else:
-    engine = build_engine(settings)
+    engine = build_engine(settings, migration=True)
     try:
         with engine.connect() as connection:
             context.configure(connection=connection, target_metadata=metadata)

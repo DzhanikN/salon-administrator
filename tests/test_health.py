@@ -72,5 +72,6 @@ def test_ready_with_postgresql():
 
 def test_openapi():
     paths = create_app().openapi()["paths"]
-    assert set(paths) == {"/health/live", "/health/ready"}
+    assert set(paths) == {"/health/live", "/health/ready", "/api/v1/public/profile"}
+    assert "404" in paths["/api/v1/public/profile"]["get"]["responses"]
     assert "503" in paths["/health/ready"]["get"]["responses"]

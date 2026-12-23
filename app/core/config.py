@@ -1,12 +1,17 @@
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
+
+from app.core.domains import normalize_domain
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", hide_input_in_errors=True
     )
+
+    base_domain: str = "salon.test"
+    _validate_domain = field_validator("base_domain")(normalize_domain)
 
     postgres_host: str = Field(min_length=1)
     postgres_port: int = Field(ge=1, le=65535)

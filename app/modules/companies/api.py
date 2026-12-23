@@ -1,0 +1,77 @@
+from collections.abc import Iterator
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.core.domains import slug_from_host
+from app.modules.companies.models import CompanyProfile
+
+router = APIRouter(prefix="/api/v1/public", tags=["companies"])
+
+
+class Profile(BaseModel):
+    name: str
+    logo_url: str | None
+    primary_color: str | None
+    secondary_color: str | None
+    public_email: str | None
+    public_phone: str | None
+    timezone: str
+
+
+class Error(BaseModel):
+    code: str
+    message: str
+    request_id: UUID
+
+
+class CompanyNotFound(Exception):
+    pass
+
+
+async def not_found(request: Request, exc: CompanyNotFound) -> JSONResponse:
+    error = Error(code="not_found", message="Профиль не найден", request_id=uuid4())
+    return JSONResponse(error.model_dump(mode="json"), status_code=404)
+
+
+@dataclass(frozen=True)
+class Tenant:
+    company_id: UUID
+    session: Session
+
+
+def tenant_context(request: Request) -> Iterator[Tenant]:
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        raise CompanyNotFound
+    try:
+        slug = slug_from_host(hosts[0], request.app.state.base_domain)
+    except ValueError:
+        raise CompanyNotFound from None
+
+    with Session(request.app.state.engine) as session, session.begin():
+        company_id = session.scalar(
+            text("SELECT public.resolve_company(:slug)"), {"slug": slug}
+        )
+        if company_id is None:
+            raise CompanyNotFound
+        session.execute(
+            text("SELECT set_config('app.company_id', :id, true)"),
+            {"id": str(company_id)},
+        )
+        yield Tenant(company_id, session)
+
+
+@router.get("/profile", responses={404: {"model": Error}})
+def public_profile(tenant: Tenant = Depends(tenant_context)) -> Profile:
+    profile = tenant.session.scalar(
+        select(CompanyProfile).where(CompanyProfile.company_id == tenant.company_id)
+    )
+    if profile is None:
+        raise CompanyNotFound
+    return Profile.model_validate(profile, from_attributes=True)

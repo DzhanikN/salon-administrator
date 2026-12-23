@@ -5,12 +5,15 @@ from fastapi import FastAPI
 from app.core.config import Settings
 from app.core.database import build_engine
 from app.health import router
+from app.modules.companies import api as companies
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        engine = build_engine(settings or Settings())
+        config = settings or Settings()
+        app.state.base_domain = config.base_domain
+        engine = build_engine(config)
         app.state.engine = engine
         try:
             yield
@@ -19,6 +22,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Salon Administrator", version="0.1.0", lifespan=lifespan)
     app.include_router(router)
+    app.include_router(companies.router)
+    app.add_exception_handler(companies.CompanyNotFound, companies.not_found)
     return app
 
 
