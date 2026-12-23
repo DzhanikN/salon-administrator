@@ -45,6 +45,14 @@ class Tenant:
     session: Session
 
 
+def bind_company(session: Session, company_id: UUID) -> Tenant:
+    session.execute(
+        text("SELECT set_config('app.company_id', :id, true)"),
+        {"id": str(company_id)},
+    )
+    return Tenant(company_id, session)
+
+
 def tenant_context(request: Request) -> Iterator[Tenant]:
     hosts = request.headers.getlist("host")
     if len(hosts) != 1:
@@ -60,11 +68,7 @@ def tenant_context(request: Request) -> Iterator[Tenant]:
         )
         if company_id is None:
             raise CompanyNotFound
-        session.execute(
-            text("SELECT set_config('app.company_id', :id, true)"),
-            {"id": str(company_id)},
-        )
-        yield Tenant(company_id, session)
+        yield bind_company(session, company_id)
 
 
 @router.get("/profile", responses={404: {"model": Error}})

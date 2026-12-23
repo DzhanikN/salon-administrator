@@ -25,11 +25,15 @@ def normalize_domain(value: str) -> str:
     return domain
 
 
-def slug_from_host(host: str, base_domain: str) -> str:
+def label_from_host(host: str, base_domain: str) -> str:
     name, separator, port = host.partition(":")
     if separator and (not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
         raise ValueError("Invalid port")
     label, _, suffix = normalize_domain(name).partition(".")
     if suffix != base_domain:
         raise ValueError("Unexpected domain")
-    return normalize_slug(label)
+    return label
+
+
+def slug_from_host(host: str, base_domain: str) -> str:
+    return normalize_slug(label_from_host(host, base_domain))

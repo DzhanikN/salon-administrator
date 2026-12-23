@@ -31,7 +31,8 @@ def verify_runtime_role(connection, _record) -> None:
                AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
                AND NOT EXISTS (
                    SELECT FROM pg_class WHERE relowner = r.oid
-                   AND relname IN ('company', 'company_profile')
+                   AND relname IN ('company', 'company_profile', 'member', 'login_session',
+                                   'registration', 'auth_attempt', 'trial', 'plan_version', 'owner_event')
                )
             FROM pg_roles r WHERE rolname = current_user
         """)

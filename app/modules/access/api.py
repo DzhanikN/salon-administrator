@@ -1,0 +1,185 @@
+import secrets
+from dataclasses import dataclass
+from datetime import timedelta
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import SecretStr
+from sqlalchemy import select, update
+
+from app.core.domains import slug_from_host
+from app.modules.access.models import LoginSession, Member
+from app.modules.access.schemas import (
+    Address, Credentials, CurrentUser, SessionResult, SetPassword, SettingsPatch, SettingsView,
+)
+from app.modules.access.security import (
+    Failure, clock, digest, dummy_hash, hasher, matches, throttle,
+)
+from app.modules.audit.models import OwnerEvent
+from app.modules.companies.api import CompanyNotFound, Error, Tenant, tenant_context
+from app.modules.companies.registration import settings
+from app.modules.delivery.email import Email
+from app.modules.subscriptions.models import trial_status
+
+
+def private(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(
+    prefix="/api/v1", tags=["owner"], dependencies=[Depends(private)],
+    responses={code: {"model": Error} for code in (400, 401, 404, 422, 429)},
+)
+tenant_db = Depends(tenant_context, scope="function")
+bearer = HTTPBearer(auto_error=False)
+
+
+def host(request: Request) -> str:
+    hosts = request.headers.getlist("host")
+    if len(hosts) == 1:
+        try:
+            base = request.app.state.base_domain
+            return f"{slug_from_host(hosts[0], base)}.{base}"
+        except ValueError:
+            pass
+    raise CompanyNotFound
+
+
+def login_input(request: Request, body: Credentials) -> Credentials:
+    throttle(request, "login", f"{host(request)}:{body.email}")
+    return body
+
+
+def reset_input(request: Request, body: Address) -> Address:
+    throttle(request, "reset", f"{host(request)}:{body.email}")
+    return body
+
+
+def password_input(request: Request, body: SetPassword) -> SetPassword:
+    throttle(request, "new_password")
+    return body
+
+
+def find_owner(tenant: Tenant, email: str) -> Member | None:
+    return tenant.session.scalar(select(Member).where(
+        Member.company_id == tenant.company_id, Member.email == email,
+        Member.active, Member.role == "owner",
+    ).with_for_update())
+
+
+def event(tenant: Tenant, member: Member, action: str) -> None:
+    tenant.session.add(OwnerEvent(company_id=tenant.company_id, member_id=member.id, action=action))
+
+
+@router.post("/auth/sessions")
+def login(body: Credentials = Depends(login_input), tenant: Tenant = tenant_db) -> SessionResult:
+    member = find_owner(tenant, body.email)
+    encoded = member.password_hash if member else dummy_hash
+    if not matches(encoded, body.password.get_secret_value()) or not member:
+        raise Failure(401, "invalid_credentials")
+    token = secrets.token_urlsafe(32)
+    expires = clock(tenant.session) + timedelta(hours=12)
+    tenant.session.add(LoginSession(
+        company_id=tenant.company_id, digest=digest(token), member_id=member.id, expires_at=expires
+    ))
+    event(tenant, member, "login")
+    return SessionResult(access_token=token, expires_at=expires)
+
+
+@dataclass(frozen=True)
+class Owner:
+    tenant: Tenant
+    member: Member
+    login: LoginSession
+
+
+def authenticated(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    tenant: Tenant = tenant_db,
+) -> Owner:
+    if not credentials:
+        raise Failure(401, "invalid_session")
+    db = tenant.session
+    key = digest(credentials.credentials)
+    # Блокируем сначала членство, затем сессию, как при смене пароля.
+    member = db.scalar(select(Member).where(
+        Member.company_id == tenant.company_id, Member.active, Member.role == "owner",
+        Member.id == select(LoginSession.member_id).where(
+            LoginSession.company_id == tenant.company_id, LoginSession.digest == key,
+        ).scalar_subquery(),
+    ).with_for_update())
+    if not member:
+        raise Failure(401, "invalid_session")
+    session = db.get(LoginSession, (tenant.company_id, key), with_for_update=True)
+    if not session or session.revoked_at or session.expires_at <= clock(db):
+        raise Failure(401, "invalid_session")
+    return Owner(tenant, member, session)
+
+
+@router.delete("/auth/sessions/current", status_code=204)
+def logout(owner: Owner = Depends(authenticated)) -> None:
+    owner.login.revoked_at = clock(owner.tenant.session)
+    event(owner.tenant, owner.member, "logout")
+
+
+@router.post("/auth/password-resets", status_code=202)
+def request_reset(
+    request: Request, tasks: BackgroundTasks,
+    body: Address = Depends(reset_input), tenant: Tenant = tenant_db,
+) -> dict:
+    member = find_owner(tenant, body.email)
+    if member:
+        token = secrets.token_urlsafe(32)
+        member.reset_digest = digest(token)
+        member.reset_until = clock(tenant.session) + timedelta(minutes=15)
+        tasks.add_task(request.app.state.mail.send,
+                       Email(body.email, "reset", host(request), SecretStr(token)))
+    return {"status": "accepted"}
+
+
+@router.post("/auth/password-resets/confirm", status_code=204)
+def change_password(body: SetPassword = Depends(password_input), tenant: Tenant = tenant_db) -> None:
+    db = tenant.session
+    member = db.scalar(select(Member).where(
+        Member.company_id == tenant.company_id, Member.active, Member.role == "owner",
+        Member.reset_digest == digest(body.token.get_secret_value()),
+    ).with_for_update())
+    if not member or not member.reset_until or member.reset_until <= clock(db):
+        raise Failure(400, "invalid_token")
+    member.password_hash = hasher.hash(body.password.get_secret_value())
+    member.reset_digest = member.reset_until = None
+    db.execute(update(LoginSession).where(
+        LoginSession.company_id == tenant.company_id, LoginSession.member_id == member.id,
+        LoginSession.revoked_at.is_(None),
+    ).values(revoked_at=clock(db)))
+    event(tenant, member, "password_changed")
+
+
+@router.get("/me")
+def me(owner: Owner = Depends(authenticated)) -> CurrentUser:
+    member = owner.member
+    db = owner.tenant.session
+    trial, active = trial_status(db, member.company_id, clock(db))
+    return CurrentUser(
+        id=member.id, email=member.email, role=member.role, company_id=member.company_id,
+        trial_start=trial.starts_at, trial_end=trial.ends_at, trial_active=active,
+    )
+
+
+@router.get("/business/profile")
+def get_settings(owner: Owner = Depends(authenticated)) -> SettingsView:
+    tenant = owner.tenant
+    profile = settings(tenant.session, tenant.company_id)
+    return SettingsView.model_validate(profile, from_attributes=True)
+
+
+@router.patch("/business/profile")
+def edit_settings(body: SettingsPatch, owner: Owner = Depends(authenticated)) -> SettingsView:
+    changes = body.model_dump(exclude_unset=True)
+    if not changes or any(changes.get(key, True) is None
+                          for key in ("timezone", "name", "manual_confirmation")):
+        raise Failure(422, "invalid_input")
+    tenant = owner.tenant
+    profile = settings(tenant.session, tenant.company_id, changes)
+    event(tenant, owner.member, "settings_changed")
+    return SettingsView.model_validate(profile, from_attributes=True)
