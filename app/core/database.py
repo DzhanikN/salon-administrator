@@ -33,7 +33,8 @@ def verify_runtime_role(connection, _record) -> None:
                    SELECT FROM pg_class WHERE relowner = r.oid
                    AND relname IN ('company', 'company_profile', 'member', 'login_session',
                                    'registration', 'auth_attempt', 'trial', 'plan_version', 'owner_event',
-                                   'branch', 'staff', 'service', 'staff_branch', 'offering', 'calendar_rule')
+                                   'branch', 'staff', 'service', 'staff_branch', 'offering', 'calendar_rule',
+                                   'client', 'guest_session', 'guest_challenge')
                )
             FROM pg_roles r WHERE rolname = current_user
         """)

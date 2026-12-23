@@ -1,3 +1,4 @@
+import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -5,6 +6,8 @@ from fastapi.exceptions import RequestValidationError
 
 from app.core.config import Settings
 from app.core.database import build_engine
+from app.modules.clients import api as clients
+from app.modules.delivery.guest import TestChannel
 from app.health import router
 from app.modules.companies import api as companies
 from app.modules.catalog import api as catalog
@@ -25,6 +28,11 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
                     "Production requires a real email delivery adapter. TestMailbox is disabled."
                 )
         app.state.mail = mail if mail is not None else TestMailbox()
+        app.state.guest_key = secrets.token_bytes(32)
+        app.state.guest_channels = (
+            {name: TestChannel() for name in ("sms", "email")}
+            if config.app_env in {"development", "test"} else {}
+        )
         engine = build_engine(config)
         app.state.engine = engine
         try:
@@ -34,6 +42,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
 
     app = FastAPI(title="Salon Administrator", version="0.1.0", lifespan=lifespan)
     app.include_router(router)
+    app.include_router(clients.router)
     app.include_router(companies.router)
     app.include_router(catalog.public)
     app.include_router(catalog.business)

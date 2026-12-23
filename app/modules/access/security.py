@@ -37,7 +37,7 @@ class Failure(Exception):
         self.code = code
 
 
-async def failure_response(request: Request, exc: Failure) -> JSONResponse:
+def failure_response(request: Request, exc: Failure) -> JSONResponse:
     error = Error(code=exc.code, message="Запрос отклонён", request_id=uuid4())
     return JSONResponse(error.model_dump(mode="json"), status_code=exc.status,
                         headers={"Cache-Control": "no-store"})
@@ -45,7 +45,7 @@ async def failure_response(request: Request, exc: Failure) -> JSONResponse:
 
 async def invalid_input(request: Request, exc: Exception) -> JSONResponse:
     # Стандартный ответ валидации может содержать пароль или токен из запроса.
-    return await failure_response(request, Failure(422, "invalid_input"))
+    return failure_response(request, Failure(422, "invalid_input"))
 
 
 def throttle(request: Request, operation: str, account: str | None = None) -> None:

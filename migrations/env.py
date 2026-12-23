@@ -6,6 +6,7 @@ from app.modules.companies import models  # noqa: F401
 from app.modules.catalog import models as catalog  # noqa: F401
 from app.modules.calendar import models as calendar  # noqa: F401
 from app.modules.access import models as access  # noqa: F401
+from app.modules.clients import models as clients  # noqa: F401
 from app.modules.audit import models as audit  # noqa: F401
 from app.modules.subscriptions import models as subscriptions  # noqa: F401
 
