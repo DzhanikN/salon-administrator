@@ -9,6 +9,7 @@ REQUIRED = {
     "test_ready_with_postgresql",
     "test_rls_read_update_and_no_context",
     "test_confirm_atomic_replay_and_hashes",
+    "test_catalog_rls_and_foreign_keys",
 }
 
 
