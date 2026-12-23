@@ -17,6 +17,11 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
     async def lifespan(app: FastAPI):
         config = settings or Settings()
         app.state.base_domain = config.base_domain
+        if config.app_env not in {"development", "test"}:
+            if mail is None or isinstance(mail, TestMailbox):
+                raise RuntimeError(
+                    "Production requires a real email delivery adapter. TestMailbox is disabled."
+                )
         app.state.mail = mail if mail is not None else TestMailbox()
         engine = build_engine(config)
         app.state.engine = engine

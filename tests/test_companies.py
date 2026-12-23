@@ -30,7 +30,7 @@ def test_domains():
 def config():
     if os.getenv("RUN_POSTGRES_TESTS") != "1":
         pytest.skip("requires PostgreSQL")
-    settings = Settings(base_domain=DOMAIN)
+    settings = Settings(app_env="test", base_domain=DOMAIN)
     if not settings.postgres_db.endswith("_test"):
         pytest.fail("Use a dedicated database ending in _test")
     return settings

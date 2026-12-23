@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
@@ -10,6 +12,7 @@ class Settings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", hide_input_in_errors=True
     )
 
+    app_env: Literal["production", "development", "test"] = "production"
     base_domain: str = "salon.test"
     _validate_domain = field_validator("base_domain")(normalize_domain)
 

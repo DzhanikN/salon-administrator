@@ -46,7 +46,7 @@ def admin():
 @pytest.fixture
 def client(admin):
     mail = Mailbox()
-    app = create_app(Settings(base_domain="example.test"), mail)
+    app = create_app(Settings(app_env="test", base_domain="example.test"), mail)
     with TestClient(app, client=(uuid4().hex, 1234)) as http:
         yield http
     with admin.begin() as conn:

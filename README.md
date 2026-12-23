@@ -16,7 +16,7 @@ python -m venv .venv
 Copy-Item .env.example .env -ErrorAction Stop -Confirm
 ```
 
-В локальном `.env` задайте случайный непустой `POSTGRES_PASSWORD` для рабочей роли `salon_app`. Если файл уже есть, пропустите копирование и обновите `POSTGRES_USER` и `BASE_DOMAIN` по образцу. Пароль миграций должен отличаться от рабочего. Передавайте его только через переменную процесса `MIGRATION_PASSWORD` в терминале миграций. Для одноразовой БД сгенерируйте его следующей командой.
+В локальном `.env` задайте случайный непустой `POSTGRES_PASSWORD` для рабочей роли `salon_app` и явно выберите `APP_ENV=development`. Если файл уже есть, пропустите копирование и обновите `APP_ENV`, `POSTGRES_USER` и `BASE_DOMAIN` по образцу. Пароль миграций должен отличаться от рабочего. Передавайте его только через переменную процесса `MIGRATION_PASSWORD` в терминале миграций. Для одноразовой БД сгенерируйте его следующей командой.
 
 ```powershell
 $env:MIGRATION_PASSWORD = python -c "import secrets; print(secrets.token_urlsafe(32))"
@@ -63,7 +63,9 @@ Remove-Item Env:RUN_POSTGRES_TESTS
 3. На `<slug>.salon.test` войти через POST `/api/v1/auth/sessions` с email и паролем. На GET `/api/v1/me` и GET или PATCH `/api/v1/business/profile` передавать Bearer-токен. Выход — DELETE `/api/v1/auth/sessions/current`.
 4. Для восстановления запросить письмо через POST `/api/v1/auth/password-resets` и задать новый пароль через POST `/api/v1/auth/password-resets/confirm`. Все старые сессии отзываются.
 
-Тестовый адаптер `TestMailbox` доступен только в памяти процесса приложения. Реальные письма не отправляются, токены не выводятся в журнал или через служебный API. Для ручной проверки логики внутри одного процесса используйте пример [тестов регистрации](tests/test_owner.py) с `create_app(..., mail=...)`. Завершить регистрацию через один только Swagger UI без доступа к тестовому ящику нельзя. Контракт и сроки приведены в [API.md](docs/API.md).
+`TestMailbox` разрешён только при явном `APP_ENV=development` или `APP_ENV=test`. Без переменной используется `production`. В этом режиме запуск останавливается с ошибкой, если адаптер отсутствует или передан `TestMailbox`. Неизвестный режим отклоняется при проверке конфигурации.
+
+Реальная отправка не подключена. Тестовые письма остаются в памяти процесса. Токены не выводятся в журнал или через служебный API. Для ручной проверки логики внутри одного процесса используйте пример [тестов регистрации](tests/test_owner.py) с `create_app(..., mail=...)`. Завершить регистрацию через один только Swagger UI без доступа к тестовому ящику нельзя. Контракт и сроки приведены в [API.md](docs/API.md).
 
 Пробный период начинается после подтверждения. Первоначальный тариф `default` даёт 30 суток. Для новой версии тарифа роль миграций задаёт `code` и `trial_days` в `plan_version`. Выбор производится полем `plan` при регистрации. Срок действующей пробы не меняется задним числом.
 
@@ -87,6 +89,23 @@ Remove-Item Env:RUN_POSTGRES_TESTS
 ```
 
 В Bash используйте `RUN_POSTGRES_TESTS=1 .venv/bin/python -m pytest -q` при экспортированном `MIGRATION_PASSWORD`. Без флага проверки PostgreSQL пропускаются. Для остановки приложения нажмите Ctrl+C. В терминале миграций остановите БД командой `docker compose down`, затем удалите переменную `Remove-Item Env:MIGRATION_PASSWORD`.
+
+## Автоматические проверки
+
+[Backend CI](.github/workflows/ci.yml) запускается при каждом `push` и `pull_request` на Ubuntu с Python 3.12. Задание устанавливает зависимости из `requirements-dev.txt`, выполняет `pip check` и поднимает чистый контейнер PostgreSQL 16. Для ролей миграций и приложения генерируются отдельные временные пароли. Используются только тестовые данные. Развёртывания нет.
+
+После создания роли `salon_app` CI выполняет `alembic upgrade head`, `alembic current`, `alembic check` и полный pytest с `RUN_POSTGRES_TESTS=1`. Ошибка теста, любой пропуск или отсутствие контрольных тестов готовности БД, RLS и регистрации завершают проверку ошибкой. При переименовании этих тестов обновите [проверку JUnit](scripts/check_ci_tests.py).
+
+Для локального повтора на подготовленной тестовой БД в терминале миграций выполните
+
+```powershell
+$env:APP_ENV = "test"
+$env:RUN_POSTGRES_TESTS = "1"
+$report = Join-Path $env:TEMP "salon-pytest.xml"
+.\.venv\Scripts\python.exe -m pytest -ra --junitxml=$report
+if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe scripts/check_ci_tests.py $report }
+Remove-Item Env:RUN_POSTGRES_TESTS, Env:APP_ENV
+```
 
 ## Проектная документация
 

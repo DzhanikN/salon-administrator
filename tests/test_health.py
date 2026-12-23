@@ -14,6 +14,7 @@ from app.main import create_app
 @pytest.fixture
 def settings(monkeypatch):
     for name, value in {
+        "APP_ENV": "test",
         "POSTGRES_HOST": "127.0.0.1",
         "POSTGRES_PORT": "55432",
         "POSTGRES_USER": "salon",
@@ -64,7 +65,7 @@ def test_db_connection_refused(settings):
 
 @pytest.mark.skipif(os.getenv("RUN_POSTGRES_TESTS") != "1", reason="requires PostgreSQL")
 def test_ready_with_postgresql():
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(Settings(app_env="test"))) as client:
         response = client.get("/health/ready")
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}

@@ -1,0 +1,78 @@
+name: Backend CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    name: Python 3.12 / PostgreSQL 16
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_ENV: test
+      RUN_POSTGRES_TESTS: "1"
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "55432"
+      POSTGRES_DB: salon_ci_test
+      POSTGRES_USER: salon_app
+      MIGRATION_USER: salon_migrator
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+
+      - name: Generate temporary database credentials
+        run: |
+          for var in POSTGRES_PASSWORD MIGRATION_PASSWORD; do
+            value=$(openssl rand -hex 32)
+            echo "::add-mask::$value"
+            echo "$var=$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Start clean PostgreSQL and create the runtime role
+        run: |
+          POSTGRES_PASSWORD="$MIGRATION_PASSWORD" docker run -d --name salon-ci-db \
+            -e POSTGRES_PASSWORD -e POSTGRES_DB -e POSTGRES_USER="$MIGRATION_USER" \
+            -p "127.0.0.1:$POSTGRES_PORT:5432" postgres:16
+          ready() {
+            docker exec salon-ci-db pg_isready -q -h 127.0.0.1 -U "$MIGRATION_USER" -d "$POSTGRES_DB"
+          }
+          for i in {1..60}; do
+            if ready; then break; fi
+            sleep 1
+          done
+          ready
+          APP_PASSWORD="$POSTGRES_PASSWORD" docker exec -i -e APP_PASSWORD salon-ci-db \
+            psql -X -v ON_ERROR_STOP=1 -U "$MIGRATION_USER" -d "$POSTGRES_DB" < scripts/init-test-db.sql
+
+      - name: Apply migrations from scratch and check the schema
+        run: |
+          python -m alembic upgrade head
+          python -m alembic current
+          python -m alembic check
+
+      - name: Run full pytest suite and reject skipped tests
+        shell: bash
+        run: |
+          python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" | tee "$RUNNER_TEMP/pytest.log"
+          python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml"
+          summary=$(tail -n 1 "$RUNNER_TEMP/pytest.log" | tr -d '=')
+          echo "::notice title=pytest::$summary"
+
+      - name: Remove temporary PostgreSQL
+        if: always()
+        run: docker rm -fv salon-ci-db || true
