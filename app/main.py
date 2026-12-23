@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 
 from app.core.config import Settings
 from app.core.database import build_engine
+from app.modules.bookings import api as bookings
 from app.modules.clients import api as clients
 from app.modules.delivery.guest import TestChannel
 from app.health import router
@@ -43,6 +44,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
     app = FastAPI(title="Salon Administrator", version="0.1.0", lifespan=lifespan)
     app.include_router(router)
     app.include_router(clients.router)
+    app.include_router(bookings.router)
     app.include_router(companies.router)
     app.include_router(catalog.public)
     app.include_router(catalog.business)

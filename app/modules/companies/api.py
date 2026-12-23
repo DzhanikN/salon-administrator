@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.domains import slug_from_host
@@ -68,7 +69,13 @@ def tenant_context(request: Request) -> Iterator[Tenant]:
         )
         if company_id is None:
             raise CompanyNotFound
-        yield bind_company(session, company_id)
+        try:
+            yield bind_company(session, company_id)
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) in {"55P03", "40P01"}:
+                from app.modules.access.security import Failure
+                raise Failure(503, "retry") from None
+            raise
 
 
 @router.get("/profile", responses={404: {"model": Error}})

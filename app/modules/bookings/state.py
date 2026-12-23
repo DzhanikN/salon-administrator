@@ -1,0 +1,101 @@
+import re
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, field_validator
+from sqlalchemy import or_, select
+
+from app.modules.access.schemas import Body
+from app.modules.access.security import clock
+from app.modules.bookings.models import Appointment, Outbox, Transition
+from app.modules.calendar.windows import UTC
+from app.modules.companies.api import Tenant
+
+
+class Create(Body):
+    branch_id: UUID
+    staff_id: UUID
+    service_id: UUID
+    starts_at: AwareDatetime
+
+    @field_validator("starts_at", mode="before")
+    @classmethod
+    def require_string(cls, value):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", value
+        ):
+            raise ValueError("RFC 3339 required")
+        return value
+
+    @field_validator("starts_at")
+    @classmethod
+    def normalize(cls, value):
+        if not 1 < value.year < 9999:
+            raise ValueError("Invalid date")
+        return value.astimezone(UTC)
+
+
+class View(BaseModel):
+    id: UUID
+    branch_id: UUID
+    staff_id: UUID
+    service_id: UUID
+    starts_at: datetime
+    ends_at: datetime
+    created_at: datetime
+    confirmation_deadline: datetime | None
+    status: Literal["pending", "confirmed", "expired"]
+    version: int
+    duration_minutes: int
+    price_kopecks: int
+    currency: str
+
+
+def record(tenant: Tenant, visit: Appointment, action: str, now: datetime,
+           actor: UUID | None = None) -> View:
+    db = tenant.session
+    db.flush()
+    view = View.model_validate(visit, from_attributes=True)
+    identity = dict(company_id=tenant.company_id, appointment_id=visit.id, version=visit.version)
+    db.add(Transition(**identity, action=action, actor=actor, occurred_at=now,
+                      snapshot=view.model_dump(mode="json")))
+    db.flush()
+    db.add(Outbox(**identity, event="appointment." + action))
+    return view
+
+
+def overdue(visit: Appointment, now: datetime) -> bool:
+    return visit.status == "pending" and visit.confirmation_deadline <= now
+
+
+def expire(tenant: Tenant, visit: Appointment, now: datetime) -> bool:
+    """Вызывается под блокировками календаря и визита."""
+    if not overdue(visit, now):
+        return False
+    visit.status = "expired"
+    visit.version += 1
+    record(tenant, visit, "expired", now)
+    return True
+
+
+def staff_visits(tenant: Tenant, staff_id: UUID):
+    return select(Appointment).where(Appointment.company_id == tenant.company_id,
+                                     Appointment.staff_id == staff_id)
+
+
+def expire_due(tenant: Tenant, staff_id: UUID, now: datetime) -> int:
+    query = staff_visits(tenant, staff_id).where(
+        Appointment.status == "pending", Appointment.confirmation_deadline <= now
+    ).order_by(Appointment.id).with_for_update()
+    return sum(expire(tenant, visit, now) for visit in tenant.session.scalars(query))
+
+
+def occupied(tenant: Tenant, staff_id: UUID, start: datetime, end: datetime):
+    now = clock(tenant.session)
+    query = staff_visits(tenant, staff_id).where(
+        Appointment.starts_at < end, Appointment.ends_at > start,
+        or_(Appointment.status == "confirmed",
+            (Appointment.status == "pending") & (Appointment.confirmation_deadline > now)),
+    ).order_by(Appointment.starts_at)
+    return tenant.session.scalars(query).all()

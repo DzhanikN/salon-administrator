@@ -47,7 +47,8 @@ def client(admin):
             for company_id in filter(None, ids):
                 conn.execute(text("SELECT set_config('app.company_id', :id, true)"),
                              {"id": str(company_id)})
-                for table in ("guest_session", "guest_challenge", "client",
+                for table in ("appointment_outbox", "appointment_result", "appointment_history",
+                              "appointment", "guest_session", "guest_challenge", "client",
                               "calendar_rule", "offering", "staff_branch", "staff", "branch", "service",
                               "owner_event", "login_session", "member", "trial", "company_profile"):
                     conn.execute(text(f"DELETE FROM {table} WHERE company_id=:id"), {"id": company_id})

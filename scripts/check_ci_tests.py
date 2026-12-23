@@ -6,6 +6,8 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
+    "test_atomic_replay_and_snapshot",
+    "test_rollback_and_late_confirmation",
     "test_once_and_isolation",
     "test_ready_with_postgresql",
     "test_rls_read_update_and_no_context",

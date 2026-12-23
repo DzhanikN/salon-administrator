@@ -6,9 +6,10 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, delete, func, or_, select
 
 from app.modules.access.security import Failure, clock
+from app.modules.bookings.state import expire_due, occupied
 from app.modules.calendar.models import CalendarRule as Rule
 from app.modules.calendar.schemas import ExceptionInput, ExceptionView, Schedule, Shift, Slot
-from app.modules.calendar.windows import DAY, UTC, slots, windows
+from app.modules.calendar.windows import DAY, UTC, slots, subtract, windows
 from app.modules.catalog.models import Branch, Staff, StaffBranch
 from app.modules.catalog.queries import offerings
 from app.modules.companies.api import Tenant
@@ -18,7 +19,7 @@ MAX_RANGE = timedelta(days=31)
 
 
 def lock_calendar(tenant: Tenant, staff_id: UUID) -> Staff:
-    """Shared write protocol for schedules and future bookings, until transaction end."""
+    """Shared write protocol for schedules and bookings, until transaction end."""
     staff = tenant.session.scalar(select(Staff).where(
         Staff.company_id == tenant.company_id, Staff.id == staff_id,
     ).with_for_update().execution_options(populate_existing=True))
@@ -77,7 +78,10 @@ def check_conflicts(tenant: Tenant, staff_id: UUID) -> None:
     # Keep conflict validation bounded without imposing a latest bookable date.
     if occurrences > 50000:
         raise Failure(422, "schedule_too_large")
-    if len(by_branch) < 2:
+    now = clock(db)
+    expire_due(tenant, staff_id, now)
+    visits = occupied(tenant, staff_id, now, datetime.max.replace(tzinfo=UTC))
+    if len(by_branch) < 2 and not visits:
         return
     zones = db.execute(select(
         Branch.id, func.coalesce(Branch.timezone, CompanyProfile.timezone),
@@ -85,8 +89,14 @@ def check_conflicts(tenant: Tenant, staff_id: UUID) -> None:
         Branch.company_id == tenant.company_id, Branch.id.in_(by_branch),
     ))
     intervals = []
+    shifts = {}
     for branch_id, zone in zones:
-        intervals.extend(windows(by_branch[branch_id] + global_absences, branch_id, ZoneInfo(zone)))
+        shifts[branch_id] = windows(by_branch[branch_id] + global_absences, branch_id, ZoneInfo(zone))
+        intervals.extend(shifts[branch_id])
+    for visit in visits:
+        if not any(a <= visit.starts_at and visit.ends_at <= b
+                   for a, b in shifts.get(visit.branch_id, ())):
+            raise Failure(409, "calendar_conflict")
     # Windows from a single branch have already been merged.
     intervals.sort()
     for previous, following in zip(intervals, intervals[1:]):
@@ -194,6 +204,8 @@ def available_slots(tenant: Tenant, branch_id: UUID, staff_id: UUID, service_id:
     zone = ZoneInfo(name)
     work = windows([row[3] for row in rows if row[3] is not None], branch_id, zone,
                    start.astimezone(zone).date() - DAY, end.astimezone(zone).date())
+    busy = occupied(tenant, staff_id, start, end)
+    work = list(subtract(work, [(v.starts_at, v.ends_at) for v in busy]))
     earliest = max(start, clock(tenant.session))
     return [Slot(starts_at=a, ends_at=b, timezone=name)
             for a, b in slots(work, zone, step, duration, earliest, end)]
