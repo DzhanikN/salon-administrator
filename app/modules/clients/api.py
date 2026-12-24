@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import EmailStr, Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
@@ -14,6 +14,7 @@ from app.modules.access.api import host, private, tenant_db
 from app.modules.access.schemas import Body, SessionResult
 from app.modules.access.security import Failure, clock, digest, failure_response, throttle
 from app.modules.clients.models import Challenge, Client, Guest
+from app.modules.clients.schemas import ContactFields
 from app.modules.companies.api import Error, Tenant
 from app.modules.delivery.guest import Verification
 
@@ -23,10 +24,8 @@ router = APIRouter(
 )
 
 
-class Contact(Body):
+class Contact(ContactFields):
     purpose: Literal["booking"]
-    phone: str | None = Field(default=None, pattern=r"^\+[1-9][0-9]{7,14}$")
-    email: EmailStr | None = None
 
     @model_validator(mode="after")
     def one_channel(self):

@@ -3,13 +3,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, Field, model_validator
 from sqlalchemy import or_, select
 
 from app.modules.access.schemas import Body
 from app.modules.access.security import clock
 from app.modules.bookings.models import Appointment, Outbox, Transition
 from app.modules.calendar.windows import UTC
+from app.modules.clients.schemas import ContactFields
 from app.modules.companies.api import Tenant
 
 
@@ -34,14 +35,42 @@ class Reschedule(Body):
     starts_at: Start
 
 
-class Create(Body):
+class Reservation(Body):
     branch_id: UUID
     staff_id: UUID
     service_id: UUID
     starts_at: Start
 
 
+def valid_name(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Invalid name")
+    return value
+
+
+ClientName = Annotated[str, Field(min_length=1, max_length=150, pattern=r"\S"),
+                       AfterValidator(valid_name)]
+
+
+class Create(Reservation):
+    client_name: ClientName | None = None
+
+
+class ManualCreate(Reservation, ContactFields):
+    client_name: ClientName
+    in_person: bool = False
+
+    @model_validator(mode="after")
+    def check_customer(self):
+        if self.phone and self.email:
+            raise ValueError("Choose one channel")
+        if not (self.phone or self.email or self.in_person):
+            raise ValueError("Contact required unless in person")
+        return self
+
+
 class View(BaseModel):
+    source: Literal["online", "manual"] = "online"  # Снимки до миграции 0010.
     id: UUID
     branch_id: UUID
     staff_id: UUID
@@ -55,6 +84,15 @@ class View(BaseModel):
     duration_minutes: int
     price_kopecks: int
     currency: str
+
+
+class StaffView(View):
+    client_name: str | None
+
+
+class ManagerView(StaffView):
+    contact: str | None
+    contact_verified: bool
 
 
 def record(tenant: Tenant, visit: Appointment, action: str, now: datetime,

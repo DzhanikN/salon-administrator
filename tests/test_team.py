@@ -120,7 +120,9 @@ def test_manager_scope_and_replay(salon):
     def get(resource, **params):
         return http.get(BUSINESS + resource, headers=auth, params=params)
 
-    assert get("appointments").json() == [a]
+    [first] = get("appointments").json()
+    assert first["contact"].endswith("@example.org")
+    assert first == dict(a, client_name=None, contact=first["contact"], contact_verified=True)
     assert get("staff").json()[0]["branch_ids"] == [c.branch]
     assert get("staff", service_id=service).json() == []
     assert get("services", branch_id=second).json() == []
@@ -143,7 +145,8 @@ def test_manager_scope_and_replay(salon):
     assert confirm(c, a, key=key, auth=auth).json() == confirmed.json()
     assert http.put(path + "/branches", headers=c.auth, json={"branch_ids": [second]}).status_code == 200
     assert confirm(c, a, key=key, auth=auth).status_code == 404
-    assert get("appointments").json() == [b]
+    second_visit = dict(b, client_name=None, contact=first["contact"], contact_verified=True)
+    assert get("appointments").json() == [second_visit]
     moved = change(c, b, "reschedule", "13:00", owner=True, who=auth).json()
     assert moved["status"] == "pending"
     assert change(c, moved, owner=True, who=auth).json()["status"] == "cancelled"
@@ -260,7 +263,7 @@ def test_staff_permissions(salon, admin, monkeypatch):
     assert http.put(schedule, headers=c.auth, json={"shifts": [shift(c.branch)]}).status_code == 200
     hidden = book(c, staff_id=other).json()
     a, b = book(c).json(), book(c, start="10:00").json()
-    assert http.get(VISITS, headers=auth).json() == [a, b]
+    assert http.get(VISITS, headers=auth).json() == [dict(v, client_name=None) for v in (a, b)]
     assert len(http.get(VISITS, headers=c.auth).json()) == 3
     assert http.get(VISITS + "/" + a["id"], headers=auth).headers["etag"] == '"1"'
     assert http.get(VISITS + "/" + hidden["id"], headers=auth).status_code == 404

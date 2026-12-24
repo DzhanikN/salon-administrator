@@ -1,16 +1,19 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, clock, digest
 from app.modules.bookings.models import Appointment, Result
-from app.modules.bookings.state import Create, Reschedule, View, expire, expire_due, overdue, record
+from app.modules.bookings.state import (
+    Create, ManagerView, ManualCreate, Reservation, Reschedule, StaffView, View,
+    expire, expire_due, overdue, record,
+)
 from app.modules.calendar.service import MAX_RANGE, available_slots, lock_calendar, lock_settings
 from app.modules.catalog.queries import offerings
-from app.modules.clients.models import Guest
+from app.modules.clients.models import Client, Guest
 from app.modules.companies.api import Tenant
 from app.modules.companies.models import CompanyProfile
 from app.modules.subscriptions.models import trial_status
@@ -42,8 +45,29 @@ def save(tenant, result, view):
 
 
 def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
+    if guest.company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    return _reserve(tenant, body, key, guest.client_id, guest.expires_at,
+                    Appointment(source="online", client_id=guest.client_id, guest_digest=guest.digest,
+                                client_name=body.client_name.strip() if body.client_name else None))
+
+
+def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
+    user.require("create_visit")
+    if user.branches is not None and body.branch_id not in user.branches:
+        raise Failure(404, "not_found")
+    visit = Appointment(source="manual", client_name=body.client_name.strip(),
+                        unverified_contact=body.phone or body.email)
+    return _reserve(user.tenant, body, key, user.member.id, user.login.expires_at, visit)
+
+
+def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expires_at: datetime,
+             visit: Appointment) -> View:
     db = tenant.session
-    result = command(tenant, guest.client_id, "create", key, body.model_dump_json(), guest.expires_at)
+    operation = "create_manual" if visit.source == "manual" else "create"
+    # Старые онлайн-команды не содержали client_name. Ручные сохраняют null-поля.
+    payload = body.model_dump_json(exclude_none=visit.source == "online")
+    result = command(tenant, subject, operation, key, payload, expires_at)
     if result.response:
         return View.model_validate(result.response)
     lock_settings(tenant)
@@ -57,26 +81,27 @@ def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
     if duration > MAX_RANGE:
         raise Failure(409, "slot_taken")
     end = body.starts_at + duration
-    manual = db.get(CompanyProfile, tenant.company_id).manual_confirmation
+    profile = db.get(CompanyProfile, tenant.company_id)
+    pending = visit.source == "online" and profile.manual_confirmation
     expire_due(tenant, body.staff_id, clock(db))
     if not available_slots(tenant, body.branch_id, body.staff_id, body.service_id, body.starts_at, end):
         raise Failure(409, "slot_taken")
     now = clock(db)
-    if now >= guest.expires_at:
+    if now >= expires_at:
         raise Failure(401, "invalid_session")
     if not trial_status(db, tenant.company_id, now)[1]:
         raise Failure(403, "trial_expired")
     if body.starts_at <= now:
         raise Failure(409, "slot_taken")
-    visit = Appointment(
-        **body.model_dump(), company_id=tenant.company_id, id=uuid4(), client_id=guest.client_id,
-        guest_digest=guest.digest, created_at=now, ends_at=end, price_kopecks=offer.price_kopecks,
-        currency="RUB", duration_minutes=offer.duration_minutes, version=1,
-        status="pending" if manual else "confirmed",
-        confirmation_deadline=min(body.starts_at, now + timedelta(hours=2)) if manual else None,
-    )
+    visit.company_id, visit.id = tenant.company_id, uuid4()
+    visit.branch_id, visit.staff_id, visit.service_id = body.branch_id, body.staff_id, body.service_id
+    visit.created_at, visit.starts_at, visit.ends_at = now, body.starts_at, end
+    visit.price_kopecks, visit.currency = offer.price_kopecks, "RUB"
+    visit.duration_minutes, visit.version = offer.duration_minutes, 1
+    visit.status = "pending" if pending else "confirmed"
+    visit.confirmation_deadline = min(body.starts_at, now + timedelta(hours=2)) if pending else None
     db.add(visit)
-    return persist(tenant, result, visit, "created", now, guest.client_id)
+    return persist(tenant, result, visit, "created", now, subject)
 
 
 def persist(tenant, result, visit, action, now, subject):
@@ -121,8 +146,19 @@ def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=
     db = user.tenant.session
     now = clock(db)
     views = []
-    for visit in db.scalars(query.order_by(Appointment.starts_at, Appointment.id)):
-        view = View.model_validate(visit, from_attributes=True)
+    # Явная проекция исключает контакты из SQL для мастера.
+    query = query.with_only_columns(*(getattr(Appointment, name) for name in StaffView.model_fields))
+    model = StaffView
+    if user.member.role in {"owner", "branch_manager"}:
+        model = ManagerView
+        query = query.outerjoin(Client, and_(
+            Client.company_id == Appointment.company_id, Client.id == Appointment.client_id,
+        )).add_columns(
+            func.coalesce(Client.contact, Appointment.unverified_contact).label("contact"),
+            Client.verified_at.is_not(None).label("contact_verified"),
+        )
+    for visit in db.execute(query.order_by(Appointment.starts_at, Appointment.id)):
+        view = model.model_validate(visit, from_attributes=True)
         if overdue(visit, now):
             view.status = "expired"
         views.append(view)
