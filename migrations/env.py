@@ -2,6 +2,7 @@ from alembic import context
 
 from app.core.migration_config import migration_settings
 from app.core.database import Base, build_engine
+from app.modules.bots import models as bots  # noqa: F401
 from app.modules.companies import models  # noqa: F401
 from app.modules.catalog import models as catalog  # noqa: F401
 from app.modules.calendar import models as calendar  # noqa: F401

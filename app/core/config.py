@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     platform_password: SecretStr | None = Field(default=None, min_length=1)
     platform_totp_key: SecretStr | None = Field(default=None, min_length=1)
+    bot_vault_key: SecretStr | None = None
+    bot_vault_dir: str | None = None
 
     postgres_host: str = Field(min_length=1)
     postgres_port: int = Field(ge=1, le=65535)
