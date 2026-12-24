@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     base_domain: str = "salon.test"
     _validate_domain = field_validator("base_domain")(normalize_domain)
 
+    platform_password: SecretStr | None = Field(default=None, min_length=1)
+    platform_totp_key: SecretStr | None = Field(default=None, min_length=1)
+
     postgres_host: str = Field(min_length=1)
     postgres_port: int = Field(ge=1, le=65535)
     postgres_db: str = Field(min_length=1)

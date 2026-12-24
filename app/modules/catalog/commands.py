@@ -5,19 +5,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.access.api import Principal, event
-from app.modules.access.security import Failure, clock, digest
+from app.modules.access.security import Failure, digest
 from app.modules.calendar.service import check_detach, lock_settings, recheck_zones
 from app.modules.catalog.models import Branch, Offering, Service, Staff, StaffBranch
 from app.modules.catalog.queries import detail
 from app.modules.companies.api import Tenant
-from app.modules.subscriptions.models import trial_status
-
-
-def require_trial(tenant: Tenant) -> None:
-    db = tenant.session
-    _, active = trial_status(db, tenant.company_id, clock(db))
-    if not active:
-        raise Failure(403, "trial_expired")
+from app.modules.subscriptions.service import check_capacity, lock_subscription
 
 
 def find(tenant: Tenant, model, item_id: UUID):
@@ -46,8 +39,6 @@ def set_branches(tenant: Tenant, staff: Staff, branch_ids: list[UUID]) -> bool:
     ).with_for_update())}
     current = {key for key, link in links.items() if link.active}
     requested = set(branch_ids)
-    if requested - current:
-        require_trial(tenant)
     for key in sorted(requested - current):
         if not find(tenant, Branch, key).active:
             raise Failure(409, "inactive_parent")
@@ -81,6 +72,8 @@ def create(owner: Principal, model, body, key: UUID | None):
     owner.require("admin")
     tenant = owner.tenant
     db = tenant.session
+    if model in (Branch, Staff) and body.active:
+        lock_subscription(tenant)
     signature = None
     if key is not None:
         signature = digest(json.dumps(body.model_dump(mode="json"), sort_keys=True))
@@ -91,7 +84,8 @@ def create(owner: Principal, model, body, key: UUID | None):
             if signature != existing.fingerprint:
                 raise Failure(409, "idempotency_mismatch")
             return detail(tenant, model, existing.id)
-    require_trial(tenant)
+    if model in (Branch, Staff) and body.active:
+        check_capacity(tenant, model)
     values = body.model_dump()
     branches = values.pop("branch_ids", [])
     item = model(company_id=tenant.company_id, creation_key=key, fingerprint=signature, **values)
@@ -107,6 +101,8 @@ def create(owner: Principal, model, body, key: UUID | None):
 def change(owner: Principal, model, item_id: UUID, changes: dict):
     owner.require("admin")
     tenant = owner.tenant
+    if model in (Branch, Staff) and changes.get("active"):
+        lock_subscription(tenant)
     zone_change = model is Branch and "timezone" in changes
     if zone_change:
         lock_settings(tenant, exclusive=True)
@@ -115,7 +111,8 @@ def change(owner: Principal, model, item_id: UUID, changes: dict):
     if not changes or any(changes[k] is None for k in required & changes.keys()):
         raise Failure(422, "invalid_input")
     if changes.get("active") and not item.active:
-        require_trial(tenant)
+        if model in (Branch, Staff):
+            check_capacity(tenant, model)
         if model is Offering:
             check_parents(tenant, item)
     links_changed = False
