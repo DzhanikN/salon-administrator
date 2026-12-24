@@ -18,6 +18,10 @@ class Appointment(Base):
             ["company_id", "branch_id", "staff_id", "service_id"],
             ["offering.company_id", "offering.branch_id", "offering.staff_id", "offering.service_id"],
         ),
+        ForeignKeyConstraint(["company_id", "account_id"],
+                             ["client_account.company_id", "client_account.client_id"]),
+        Index("account_visits", "company_id", "account_id", "starts_at", "id",
+              postgresql_where=text("account_id IS NOT NULL")),
         Index("pending_due", "company_id", "confirmation_deadline",
               postgresql_where=text("status='pending'")),
     )
@@ -25,6 +29,7 @@ class Appointment(Base):
     company_id: Mapped[UUID] = mapped_column(primary_key=True)
     id: Mapped[UUID] = mapped_column(primary_key=True)
     client_id: Mapped[UUID | None]
+    account_id: Mapped[UUID | None]
     guest_digest: Mapped[str | None]
     source: Mapped[str] = mapped_column(server_default="online")
     client_name: Mapped[str | None]

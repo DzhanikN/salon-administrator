@@ -6,6 +6,8 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
+    "test_claim_only_one_visit",
+    "test_account_visits_and_csrf",
     "test_manager_scope_and_replay",
     "test_staff_permissions",
     "test_invitation_and_reset",
