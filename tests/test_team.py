@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from tests.owner_support import API, admin, authenticated, client, login
 from tests.test_bookings import book, confirm, parse, pytestmark, salon
-from tests.test_calendar import TUESDAY, add, c, exception, replace, shift
+from tests.test_calendar import TUESDAY, add, c, exception, replace, shift, timed
 from tests.test_catalog import BRANCH, BUSINESS, SERVICE, Catalog
 from tests.test_guest import parallel
 from tests.test_lifecycle import change, set_time
@@ -149,6 +149,105 @@ def test_manager_scope_and_replay(salon):
     assert change(c, moved, owner=True, who=auth).json()["status"] == "cancelled"
     assert http.delete(path, headers=c.auth).status_code == 204
     assert get("appointments").status_code == 401
+
+
+def test_manager_branch_schedule(salon):
+    c = salon
+    http = c.http
+    a, b = c.branch, c.add("branches", BRANCH)["id"]
+    c.patch("staff/" + c.staff, {"branch_ids": [a, b]})
+    replace(c, shift(a), shift(b, "12:00", "15:00"))
+    hidden = add(c, timed("break", b, "14:00", "14:30"))
+    absence = add(c, exception("vacation", TUESDAY))
+    _, auth = enroll(c, "branch_manager")
+    _, staff = enroll(c, "staff")
+    other = Catalog(http).populate()
+    full = c.path + "schedule"
+    url = c.path + f"branches/{a}/schedule"
+    empty = {"shifts": []}
+    assert http.put(full, headers=auth, json=empty).status_code == 403
+    assert http.put(url, headers=staff, json=empty).status_code == 403
+    assert http.put(url, headers=c.public, json=empty).status_code == 401
+    for target in (url.replace(a, b), url.replace(a, other.branch), url.replace(c.staff, other.staff)):
+        assert http.put(target, headers=auth, json=empty).status_code == 404
+    assert http.put(url, headers=auth, json={"shifts": [shift(b)]}).status_code == 422
+    assert http.put(url, headers=auth, json=empty).json()["shifts"] == []
+    data = {"shifts": [shift(a, end="12:00")]}
+    for _ in range(2):
+        result = http.put(url, headers=auth, json=data)
+        assert result.status_code == 200
+        assert result.json() == http.get(full, headers=auth).json()
+        assert b not in result.text and hidden["id"] not in result.text
+        assert result.json()["exceptions"] == [dict(absence, kind="day_off")]
+        assert result.json()["shifts"][0]["local_end"] == "12:00:00"
+    before = http.get(full, headers=c.auth).json()
+    assert hidden in before["exceptions"]
+    assert {s["branch_id"] for s in before["shifts"]} == {a, b}
+    assert book(c).status_code == 201
+    for body in (empty, {"shifts": [shift(a, end="13:00")]}):
+        conflict = http.put(url, headers=auth, json=body)
+        assert conflict.status_code == 409 and b not in conflict.text
+    for rule in (timed("break", a, "09:00", "09:30"), timed("extra", a, "12:00", "13:00")):
+        assert http.post(c.path + "exceptions", headers=auth, json=rule).status_code == 409
+    assert http.get(full, headers=c.auth).json() == before
+
+
+def test_concurrent_branch_schedules(salon):
+    c = salon
+    a, b = c.branch, c.add("branches", BRANCH)["id"]
+    c.patch("staff/" + c.staff, {"branch_ids": [a, b]})
+    _, auth = enroll(c, "branch_manager")
+
+    def put(branch, headers, count=1):
+        return c.http.put(c.path + f"branches/{branch}/schedule", headers=headers,
+                          json={"shifts": [shift(branch, "16:00", "17:00")] * count})
+
+    results = parallel(lambda: put(a, auth), lambda: put(b, c.auth))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    current = c.http.get(c.path + "schedule", headers=c.auth).json()
+    assert sum(s["local_start"] == "16:00:00" for s in current["shifts"]) == 1
+    replace(c, shift(b))
+    assert put(a, auth, 500).status_code == 422
+    assert c.http.get(c.path + "schedule", headers=c.auth).json()["shifts"][0]["branch_id"] == b
+
+
+def test_manager_local_exceptions(salon):
+    c = salon
+    http = c.http
+    a, b = c.branch, c.add("branches", BRANCH)["id"]
+    c.patch("staff/" + c.staff, {"branch_ids": [a, b]})
+    member, auth = enroll(c, "branch_manager")
+    url = c.path + "exceptions"
+    other = Catalog(http).populate()
+    other.path = BUSINESS + f"staff/{other.staff}/"
+    foreign = add(other, exception("day_off", branch_id=other.branch))
+    hidden = add(c, exception("day_off", branch_id=b))
+    local = timed("break", a, "10:00", "11:00")
+    headers = {**auth, "Idempotency-Key": str(uuid4())}
+    created = http.post(url, headers=headers, json=local)
+    assert created.status_code == 201
+    assert http.post(url, headers=headers, json=local).json() == created.json()
+    target = url + "/" + created.json()["id"]
+    for kind in ("vacation", "sick_leave", "day_off"):
+        body = exception(kind, TUESDAY)
+        assert http.post(url, headers=auth, json=body).status_code == 403
+        assert http.put(target, headers=auth, json=body).status_code == 403
+        protected = add(c, body)
+        for rule in (protected, hidden, foreign):
+            path = url + "/" + rule["id"]
+            assert http.put(path, headers=auth, json=local).status_code == 404
+            assert http.delete(path, headers=auth).status_code == 404
+    for branch in (b, other.branch):
+        body = exception("day_off", branch_id=branch)
+        assert http.put(target, headers=auth, json=body).status_code == 404
+        assert http.post(url, headers=auth, json=body).status_code == 404
+    assert http.put(member + "/branches", headers=c.auth, json={"branch_ids": [b]}).status_code == 200
+    assert http.post(url, headers=headers, json=local).status_code == 404
+    assert http.delete(target, headers=auth).status_code == 404
+    allowed = url + "/" + hidden["id"]
+    assert http.put(allowed, headers=auth, json=dict(local, branch_id=b)).status_code == 200
+    assert http.delete(allowed, headers=auth).status_code == 204
+    assert http.delete(allowed, headers=auth).status_code == 404
 
 
 def test_staff_permissions(salon, admin, monkeypatch):

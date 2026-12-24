@@ -9,7 +9,7 @@ from app.modules.catalog.models import Branch, Staff, StaffBranch
 from app.modules.companies.api import Tenant
 
 READ = {"schedule", "visits", "complete", "no_show"}
-MANAGE = READ | {"catalog", "confirm", "cancel", "reschedule"}
+MANAGE = READ | {"edit_schedule", "catalog", "confirm", "cancel", "reschedule"}
 ACTIONS = {"owner": MANAGE | {"admin"}, "branch_manager": MANAGE, "staff": READ}
 
 

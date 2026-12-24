@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, delete, func, or_, select
 
+from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, clock
 from app.modules.bookings.models import Appointment
 from app.modules.bookings.state import expire_due, occupied
@@ -74,18 +75,19 @@ def check_conflicts(tenant: Tenant, staff_id: UUID) -> None:
     db = tenant.session
     by_branch = defaultdict(list)
     global_absences = []
-    occurrences = 0
+    regular = occurrences = 0
     for rule in db.scalars(staff_rules(tenant, staff_id)):
         if rule.branch_id is None:
             global_absences.append(rule)
         else:
             by_branch[rule.branch_id].append(rule)
         if rule.kind == "regular":
+            regular += 1
             occurrences += (rule.valid_until - rule.valid_from).days // 7 + 1
         elif rule.kind == "extra":
             occurrences += 1
     # Keep conflict validation bounded without imposing a latest bookable date.
-    if occurrences > 50000:
+    if regular > 500 or occurrences > 50000:
         raise Failure(422, "schedule_too_large")
     now = clock(db)
     expire_due(tenant, staff_id, now)
@@ -130,32 +132,61 @@ def check_detach(tenant: Tenant, staff_id: UUID, branches: set[UUID]) -> None:
         raise Failure(409, "branch_in_use")
 
 
-def replace_shifts(tenant: Tenant, staff_id: UUID, shifts: list[Shift]) -> tuple[Schedule, bool]:
-    lock_settings(tenant)
-    lock_calendar(tenant, staff_id)
-    check_links(tenant, staff_id, {s.branch_id for s in shifts})
-    current = get_schedule(tenant, staff_id)
+def lock_for_edit(user: Principal, staff_id: UUID) -> list[UUID] | None:
+    user.require("edit_schedule")
+    lock_settings(user.tenant)
+    lock_calendar(user.tenant, staff_id)
+    return user.schedule_scope(staff_id)
+
+
+def check_target(scope: list[UUID] | None, branch_id: UUID | None) -> None:
+    if scope is not None:
+        if branch_id is None:
+            raise Failure(403, "forbidden")
+        if branch_id not in scope:
+            raise Failure(404, "not_found")
+
+
+def replace_shifts(user: Principal, staff_id: UUID, shifts: list[Shift], *,
+                   branch_id: UUID | None = None) -> tuple[Schedule, bool]:
+    tenant = user.tenant
+    scope = lock_for_edit(user, staff_id)
+    check_target(scope, branch_id)
+    if branch_id is not None:
+        if any(s.branch_id != branch_id for s in shifts):
+            raise Failure(422, "branch_mismatch")
+        check_links(tenant, staff_id, {branch_id})
+        scope = [branch_id]
+    else:
+        check_links(tenant, staff_id, {s.branch_id for s in shifts})
+    current = get_schedule(tenant, staff_id, scope)
     if sorted(s.model_dump_json() for s in current.shifts) == sorted(s.model_dump_json() for s in shifts):
         return current, False
     db = tenant.session
-    db.execute(delete(Rule).where(Rule.company_id == tenant.company_id,
-                                  Rule.staff_id == staff_id, Rule.kind == "regular"))
+    removal = delete(Rule).where(Rule.company_id == tenant.company_id,
+                                 Rule.staff_id == staff_id, Rule.kind == "regular")
+    if branch_id is not None:
+        removal = removal.where(Rule.branch_id == branch_id)
+    db.execute(removal)
     for shift in shifts:
         db.add(Rule(company_id=tenant.company_id, staff_id=staff_id, kind="regular",
                     **shift.model_dump()))
     check_conflicts(tenant, staff_id)
-    return get_schedule(tenant, staff_id), True
+    return get_schedule(tenant, staff_id, scope), True
 
 
-def put_exception(tenant: Tenant, staff_id: UUID, body: ExceptionInput,
+def put_exception(user: Principal, staff_id: UUID, body: ExceptionInput,
                   exception_id: UUID | None = None, key: UUID | None = None) -> tuple[ExceptionView, bool]:
-    lock_settings(tenant)
-    lock_calendar(tenant, staff_id)
+    tenant = user.tenant
+    scope = lock_for_edit(user, staff_id)
+    check_target(scope, body.branch_id)
     db = tenant.session
     if body.branch_id:
         check_links(tenant, staff_id, {body.branch_id})
     rule_id = exception_id or (uuid5(staff_id, str(key)) if key else uuid4())
     rule = db.scalar(staff_rules(tenant, staff_id).where(Rule.id == rule_id, Rule.kind != "regular"))
+    if rule and scope is not None and rule.branch_id not in scope:
+        raise Failure(404, "not_found")
     if exception_id is not None:
         if not rule:
             raise Failure(404, "not_found")
@@ -174,13 +205,16 @@ def put_exception(tenant: Tenant, staff_id: UUID, body: ExceptionInput,
     return ExceptionView.model_validate(rule), True
 
 
-def remove_exception(tenant: Tenant, staff_id: UUID, exception_id: UUID) -> None:
-    lock_settings(tenant)
-    lock_calendar(tenant, staff_id)
-    result = tenant.session.execute(delete(Rule).where(
+def remove_exception(user: Principal, staff_id: UUID, exception_id: UUID) -> None:
+    tenant = user.tenant
+    scope = lock_for_edit(user, staff_id)
+    removal = delete(Rule).where(
         Rule.company_id == tenant.company_id, Rule.staff_id == staff_id,
         Rule.id == exception_id, Rule.kind != "regular",
-    ))
+    )
+    if scope is not None:
+        removal = removal.where(Rule.branch_id.in_(scope))
+    result = tenant.session.execute(removal)
     if not result.rowcount:
         raise Failure(404, "not_found")
     check_conflicts(tenant, staff_id)
