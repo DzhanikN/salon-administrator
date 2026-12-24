@@ -3,13 +3,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, Field, model_validator
 from sqlalchemy import or_, select
 
 from app.modules.access.schemas import Body
 from app.modules.access.security import clock
 from app.modules.bookings.models import Appointment, Outbox, Transition
 from app.modules.calendar.windows import UTC
+from app.modules.clients.schemas import ContactFields
 from app.modules.companies.api import Tenant
 
 
@@ -41,7 +42,23 @@ class Create(Body):
     starts_at: Start
 
 
+class ManualCreate(Create, ContactFields):
+    client_name: str = Field(min_length=1, max_length=150, pattern=r"\S")
+    in_person: bool = False
+
+    @model_validator(mode="after")
+    def check_customer(self):
+        if "\x00" in self.client_name:
+            raise ValueError("Invalid name")
+        if self.phone and self.email:
+            raise ValueError("Choose one channel")
+        if not (self.phone or self.email or self.in_person):
+            raise ValueError("Contact required unless in person")
+        return self
+
+
 class View(BaseModel):
+    source: Literal["online", "manual"] = "online"  # Снимки до миграции 0010.
     id: UUID
     branch_id: UUID
     staff_id: UUID
