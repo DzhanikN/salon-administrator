@@ -1,0 +1,135 @@
+import json
+from contextlib import contextmanager
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy.orm import Session
+
+from app.modules.access.api import bearer, current_user, owner_only, private
+from app.modules.access.permissions import Principal
+from app.modules.access.security import Failure, failure_response
+from app.modules.bots.adapters import ProviderError
+from app.modules.bots.service import Bots, HOOK
+from app.modules.companies.api import Error, tenant_context
+
+Channel = Literal["telegram", "max"]
+router = APIRouter(tags=["bots"], dependencies=[Depends(private)],
+                   responses={code: {"model": Error} for code in
+                              (400, 401, 403, 404, 409, 413, 422, 429, 502, 503)})
+PATH = "/api/v1/business/bots/{channel}"
+
+
+class Token(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class Rotation(Token):
+    id: UUID
+    version: int = Field(ge=1)
+
+
+class Info(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    channel: Channel
+    bot_id: int
+    version: int
+
+
+def configured(request: Request) -> Bots:
+    if request.app.state.bots is None:
+        raise Failure(503, "bots_unavailable")
+    return request.app.state.bots
+
+
+def provider_error(request: Request, exc: ProviderError):
+    if exc.retry_after is None:
+        return failure_response(request, Failure(502, "provider_error"))
+    response = failure_response(request, Failure(429, "provider_limit"))
+    response.headers["Retry-After"] = str(max(1, exc.retry_after))
+    return response
+
+
+@router.put(PATH)
+def connect(request: Request, channel: Channel, body: Token,
+            credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> Info:
+    # Сначала фиксируем адрес и секрет. Повтор после обрыва продолжает
+    # установку с тем же адресом, даже если провайдер уже принял запрос.
+    tenant_scope = contextmanager(tenant_context)
+    with tenant_scope(request) as tenant:
+        user = owner_only(current_user(credentials, tenant))
+        bots = configured(request)
+        key = bots.reserve(user, channel, body.token.get_secret_value())
+    with tenant_scope(request) as tenant:
+        user = owner_only(current_user(credentials, tenant))
+        return Info.model_validate(bots.manage(user, channel, "connect", key=key))
+
+
+@router.get(PATH)
+def details(request: Request, channel: Channel, user: Principal = Depends(owner_only)) -> Info:
+    row = configured(request).find(user, channel)
+    if not row:
+        raise Failure(404, "not_found")
+    return Info.model_validate(row)
+
+
+@router.post(PATH + "/check")
+def check(request: Request, channel: Channel, user: Principal = Depends(owner_only)) -> Info:
+    return Info.model_validate(configured(request).manage(user, channel, "check"))
+
+
+@router.post(PATH + "/rotate")
+def rotate(request: Request, channel: Channel, body: Rotation,
+           user: Principal = Depends(owner_only)) -> Info:
+    return Info.model_validate(configured(request).manage(
+        user, channel, "rotate", key=body.id, version=body.version,
+        replacement=body.token.get_secret_value()))
+
+
+@router.delete(PATH, status_code=204)
+def disconnect(request: Request, channel: Channel, id: UUID, version: int, local_only: bool = False,
+               user: Principal = Depends(owner_only)) -> None:
+    configured(request).manage(user, channel, "disconnect", key=id, version=version,
+                               local_only=local_only)
+
+
+def verified(request: Request, key: UUID):
+    bots = configured(request)
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1 or hosts[0].lower() not in (bots.host, bots.host + ":443"):
+        raise Failure(404, "not_found")
+    if request.app.state.production and request.url.scheme != "https":
+        raise Failure(404, "not_found")
+    with Session(request.app.state.engine) as db:
+        bots.authenticate(db, key, request.headers)
+    return bots
+
+
+def persist(request, bots, key, raw):
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise Failure(400, "invalid_event") from None
+    with Session(request.app.state.engine) as db, db.begin():
+        row = bots.authenticate(db, key, request.headers)
+        bots.receive(db, row, data)
+
+
+@router.post(HOOK + "/{key}", openapi_extra={"requestBody": {
+    "required": True, "content": {"application/json": {"schema": {"type": "object"}}}
+}})
+async def webhook(request: Request, key: UUID, bots: Bots = Depends(verified),
+                  x_telegram_bot_api_secret_token: str | None = Header(None),
+                  x_max_bot_api_secret: str | None = Header(None)) -> dict[str, bool]:
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 1_048_576:
+            raise Failure(413, "event_too_large")
+        raw.extend(chunk)
+    await run_in_threadpool(persist, request, bots, key, raw)
+    return {"ok": True}

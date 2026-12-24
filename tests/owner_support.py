@@ -49,7 +49,7 @@ def client(admin):
             for company_id in filter(None, ids):
                 conn.execute(text("SELECT set_config('app.company_id', :id, true)"),
                              {"id": str(company_id)})
-                for table in ("platform_audit", "subscription_outbox", "subscription_period",
+                for table in ("bot_connection", "platform_audit", "subscription_outbox", "subscription_period",
                               "appointment_outbox", "appointment_result", "appointment_history",
                               "appointment", "account_session", "client_account",
                               "guest_session", "guest_challenge", "client",

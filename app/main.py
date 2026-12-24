@@ -8,6 +8,10 @@ from cryptography.fernet import Fernet
 
 from app.core.config import Settings
 from app.core.database import build_engine
+from app.modules.bots import api as bots
+from app.modules.bots.adapters import Max, ProviderError, Telegram
+from app.modules.bots.service import Bots
+from app.modules.bots.vault import Vault
 from app.modules.bookings import account as account_visits, api as bookings
 from app.modules.clients import account, api as clients
 from app.modules.delivery.guest import TestChannel
@@ -27,6 +31,10 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
         config = settings or Settings()
         app.state.production = config.app_env == "production"
         app.state.base_domain = config.base_domain
+        app.state.bots = None
+        if app.state.production and config.bot_vault_dir and config.bot_vault_key:
+            vault = Vault(config.bot_vault_dir, config.bot_vault_key.get_secret_value())
+            app.state.bots = Bots(config.base_domain, vault, {"telegram": Telegram(), "max": Max()})
         if config.app_env not in {"development", "test"}:
             if mail is None or isinstance(mail, TestMailbox):
                 raise RuntimeError(
@@ -51,7 +59,9 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
             if app.state.platform is not None:
                 app.state.platform.dispose()
 
-    app = FastAPI(title="Salon Administrator", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="Salon Administrator", version="0.5.0", lifespan=lifespan)
+    app.include_router(bots.router)
+    app.add_exception_handler(ProviderError, bots.provider_error)
     app.include_router(router)
     app.include_router(platform.router)
     app.include_router(platform.business)

@@ -1,0 +1,108 @@
+import json
+import secrets
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from app.main import create_app
+from app.modules.bots import adapters
+from app.modules.bots.adapters import Max, ProviderError, Telegram
+
+
+@pytest.mark.parametrize("adapter_type", [Max, Telegram])
+def test_wire_contract(adapter_type, monkeypatch, caplog):
+    token = str(secrets.randbelow(999999)) + ":" + secrets.token_urlsafe(32)
+    url = "https://api.example.test/" + secrets.token_hex()
+    secret = secrets.token_hex()
+    tg = adapter_type is Telegram
+    responses = iter([{"id" if tg else "user_id": 1, "is_bot": True},
+                      {"url": ""} if tg else {"subscriptions": []},
+                      True if tg else {"success": True}, {"message": {}},
+                      True if tg else {"success": True}])
+    calls = []
+
+    class HTTP:
+        status = 200
+
+        def __init__(self, host, timeout):
+            assert host == ("api.telegram.org" if tg else "platform-api2.max.ru")
+            assert timeout > 0
+
+        def request(self, method, path, body, headers):
+            if tg:
+                assert path.startswith("/bot" + token + "/")
+            else:
+                assert token not in path and headers["Authorization"] == token
+            calls.append((method, path.split("/")[-1], json.loads(body) if body else {}))
+
+        def getresponse(self):
+            return self
+
+        def read(self, size):
+            response = next(responses)
+            return json.dumps({"ok": True, "result": response} if tg else response).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(adapters, "HTTPSConnection", HTTP)
+    bot = adapter_type()
+    assert bot.identify(token) == 1
+    assert bot.hooks(token) == set()
+    bot.install(token, url, secret)
+    bot.reply(token, 15, "Тест")
+    bot.remove(token, url)
+    assert calls[2][2]["url"] == url
+    assert calls[2][2]["secret_token" if tg else "secret"] == secret
+    assert calls[3][2]["text"] == "Тест"
+    if tg:
+        assert [x[1] for x in calls] == [
+            "getMe", "getWebhookInfo", "setWebhook", "sendMessage", "deleteWebhook"]
+    else:
+        assert [x[:2] for x in calls[:4]] == [
+            ("GET", "me"), ("GET", "subscriptions"), ("POST", "subscriptions"),
+            ("POST", "messages?chat_id=15")]
+        assert calls[4][0] == "DELETE"
+        assert parse_qs(urlsplit(calls[4][1]).query) == {"url": [url]}
+    assert token not in caplog.text and secret not in caplog.text
+
+
+def test_limits_and_errors(monkeypatch):
+    class Response:
+        status = 429
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            return self
+
+        def getheader(self, name):
+            return None
+
+        def read(self, size):
+            return b'{"parameters":{"retry_after":15},"success":false}'
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(adapters, "HTTPSConnection", lambda *a, **k: Response())
+    bot = Max()
+    with pytest.raises(ProviderError) as error:
+        bot.identify(secrets.token_hex())
+    assert error.value.retry_after == 15
+    Response.status = 200
+    with pytest.raises(ProviderError):
+        Max().identify(secrets.token_hex())
+    with pytest.raises(ValueError):
+        bot.reply(secrets.token_hex(), 1, "x" * 4001)
+
+
+def test_openapi_bots():
+    spec = create_app().openapi()
+    path = "/api/v1/business/bots/{channel}"
+    assert spec["paths"][path]["put"]["security"]
+    assert spec["paths"][path + "/rotate"]["post"]["security"]
+    schemas = spec["components"]["schemas"]
+    assert schemas["Token"]["properties"]["token"]["writeOnly"]
+    assert "token" not in schemas["Info"]["properties"]
