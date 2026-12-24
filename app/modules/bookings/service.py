@@ -1,18 +1,19 @@
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, clock, digest
 from app.modules.bookings.models import Appointment, Result
 from app.modules.bookings.state import (
-    Create, ManualCreate, Reschedule, View, expire, expire_due, overdue, record,
+    Create, ManagerView, ManualCreate, Reservation, Reschedule, StaffView, View,
+    expire, expire_due, overdue, record,
 )
 from app.modules.calendar.service import MAX_RANGE, available_slots, lock_calendar, lock_settings
 from app.modules.catalog.queries import offerings
-from app.modules.clients.models import Guest
+from app.modules.clients.models import Client, Guest
 from app.modules.companies.api import Tenant
 from app.modules.companies.models import CompanyProfile
 from app.modules.subscriptions.models import trial_status
@@ -47,7 +48,8 @@ def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
     if guest.company_id != tenant.company_id:
         raise Failure(404, "not_found")
     return _reserve(tenant, body, key, guest.client_id, guest.expires_at,
-                    Appointment(source="online", client_id=guest.client_id, guest_digest=guest.digest))
+                    Appointment(source="online", client_id=guest.client_id, guest_digest=guest.digest,
+                                client_name=body.client_name.strip() if body.client_name else None))
 
 
 def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
@@ -59,11 +61,13 @@ def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
     return _reserve(user.tenant, body, key, user.member.id, user.login.expires_at, visit)
 
 
-def _reserve(tenant: Tenant, body: Create, key: UUID, subject: UUID, expires_at: datetime,
+def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expires_at: datetime,
              visit: Appointment) -> View:
     db = tenant.session
     operation = "create_manual" if visit.source == "manual" else "create"
-    result = command(tenant, subject, operation, key, body.model_dump_json(), expires_at)
+    # Старые онлайн-команды не содержали client_name. Ручные сохраняют null-поля.
+    payload = body.model_dump_json(exclude_none=visit.source == "online")
+    result = command(tenant, subject, operation, key, payload, expires_at)
     if result.response:
         return View.model_validate(result.response)
     lock_settings(tenant)
@@ -142,8 +146,19 @@ def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=
     db = user.tenant.session
     now = clock(db)
     views = []
-    for visit in db.scalars(query.order_by(Appointment.starts_at, Appointment.id)):
-        view = View.model_validate(visit, from_attributes=True)
+    # Явная проекция исключает контакты из SQL для мастера.
+    query = query.with_only_columns(*(getattr(Appointment, name) for name in StaffView.model_fields))
+    model = StaffView
+    if user.member.role in {"owner", "branch_manager"}:
+        model = ManagerView
+        query = query.outerjoin(Client, and_(
+            Client.company_id == Appointment.company_id, Client.id == Appointment.client_id,
+        )).add_columns(
+            func.coalesce(Client.contact, Appointment.unverified_contact).label("contact"),
+            Client.verified_at.is_not(None).label("contact_verified"),
+        )
+    for visit in db.execute(query.order_by(Appointment.starts_at, Appointment.id)):
+        view = model.model_validate(visit, from_attributes=True)
         if overdue(visit, now):
             view.status = "expired"
         views.append(view)

@@ -2,10 +2,10 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
-from tests.owner_support import admin, client, headers
+from tests.owner_support import API, admin, client, headers
 from tests.test_bookings import book, counts, pytestmark, read, salon
 from tests.test_calendar import c, replace, shift
-from tests.test_catalog import BRANCH, Catalog
+from tests.test_catalog import BRANCH, BUSINESS, Catalog
 from tests.test_guest import issue, parallel, verify
 from tests.test_lifecycle import change, reminders
 from tests.test_team import VISITS, enroll
@@ -27,7 +27,8 @@ def test_walk_in_and_replay(salon, admin):
     assert v == b.json() and v["source"] == "manual"
     assert v["status"] == "confirmed" and v["confirmation_deadline"] is None
     assert a.headers["etag"] == '"1"' and a.headers["location"] == VISITS + "/" + v["id"]
-    assert c.http.get(a.headers["location"], headers=c.auth).json() == v
+    assert c.http.get(a.headers["location"], headers=c.auth).json() == dict(
+        v, client_name="Тест", contact=None, contact_verified=False)
     assert manual(c, key=key, in_person=True, client_name="Другой").json()["code"] == "idempotency_mismatch"
     assert counts(admin, c) == [1, 1, 1, 1]
     assert not reminders(admin, c)
@@ -121,3 +122,90 @@ def test_manual_validation_and_subscription(salon, admin):
     assert counts(admin, c) == [0, 0, 0, 0]
     route = c.http.app.openapi()["paths"][VISITS]["post"]
     assert route["security"] and "409" in route["responses"]
+
+
+def test_private_visit_views(salon, admin, caplog):
+    http = salon.http
+    companies = [salon, Catalog(http).populate()]
+    cases = []
+    phone = "+15550100101"
+    email = f"{uuid4().hex}@example.org"
+    caplog.set_level("INFO")
+    for company in companies:
+        company.slug = company.public["Host"].split(".")[0]
+        company.path = BUSINESS + f"staff/{company.staff}/"
+        second = company.add("branches", BRANCH)["id"]
+        company.patch("staff/" + company.staff, {"branch_ids": [company.branch, second]})
+        company.add("offerings", dict(company.triple, branch_id=second))
+        replace(company, shift(company.branch, end="12:00"), shift(second, "12:00", "15:00"))
+        manager_path, manager = enroll(company, "branch_manager")
+        staff_path, staff = enroll(company, "staff")
+        token = verify(http, company.slug, issue(http, company.slug, email=email)).json()
+        guest = headers(company.slug, token["access_token"])
+        name = "Клиент-" + company.slug
+        key = uuid4()
+        online = book(company, guest, key=key, client_name=name)
+        assert online.status_code == 201
+        a = online.json()
+        assert read(company, a, guest).json() == a
+        assert book(company, guest, key=key, client_name=name).json() == a
+        assert book(company, guest, key=key, client_name="Иное").status_code == 409
+        assert not {"client_name", "contact", "contact_verified", "client_id"} & a.keys()
+        assert email not in online.text and name not in online.text
+        assert http.get(VISITS, headers=guest).status_code == 401
+        b = manual(company, branch_id=second, phone=phone, starts_at="2030-01-07T12:00:00+01:00").json()
+        manual_key = uuid4()
+        fields = dict(email=email, client_name="Вручную", starts_at="2030-01-07T10:00:00+01:00")
+        unlinked = manual(company, manager, manual_key, **fields).json()
+        assert read(company, unlinked, guest).status_code == 404
+        full = [dict(a, client_name=name, contact=email, contact_verified=True),
+                dict(unlinked, client_name="Вручную", contact=email, contact_verified=False),
+                dict(b, client_name="Тест", contact=phone, contact_verified=False)]
+        cases.append((company, manager_path, manager, staff_path, staff, full, manual_key, fields))
+        with admin.connect() as db:
+            for table, column in (("appointment_history", "snapshot"), ("appointment_result", "response")):
+                snapshots = db.scalars(text(f"SELECT {column} FROM {table} WHERE company_id=:id"),
+                                       {"id": company.cid}).all()
+                assert len(snapshots) == 3
+                assert all(set(item) == set(a) for item in snapshots)
+
+    for i, (company, mp, manager, sp, staff, full, key, fields) in enumerate(cases):
+        other, _, _, _, _, foreign, _, _ = cases[1 - i]
+        names = [{k: v for k, v in item.items() if k not in ("contact", "contact_verified")}
+                 for item in full]
+        for auth, expected in ((company.auth, full), (manager, full[:2]), (staff, names)):
+            response = http.get(VISITS, headers=auth)
+            assert response.json() == expected
+            assert response.headers["cache-control"] == "no-store"
+            for item in expected:
+                assert http.get(VISITS + "/" + item["id"], headers=auth).json() == item
+            assert http.get(VISITS + "/" + foreign[0]["id"], headers=auth).status_code == 404
+            assert http.get(VISITS, headers=auth, params={"branch_id": other.branch}).json() == []
+            assert http.get(VISITS, headers={**auth, **other.public}).status_code == 401
+        assert http.get(VISITS + "/" + full[2]["id"], headers=manager).status_code == 404
+        for path, auth, expected in ((mp, manager, full), (sp, staff, names)):
+            assert http.put(path + "/branches", headers=company.auth,
+                            json={"branch_ids": [full[2]["branch_id"]]}).status_code == 200
+            assert http.get(VISITS, headers=auth).json() == expected[2:]
+            assert http.get(VISITS + "/" + full[0]["id"], headers=auth).status_code == 404
+            assert http.delete(path, headers=company.auth).status_code == 204
+        assert manual(company, manager, key, **fields).status_code == 401
+        assert http.delete(API + "/auth/sessions/current", headers=company.auth).status_code == 204
+        for auth in (company.auth, manager, staff):
+            assert http.get(VISITS, headers=auth).status_code == 401
+            assert http.get(VISITS + "/" + full[2]["id"], headers=auth).status_code == 401
+    for value in (email, phone, "Клиент-", "Вручную"):
+        assert value not in caplog.text
+
+
+def test_online_optional_name(salon):
+    key = uuid4()
+    original = book(salon, key=key)
+    assert original.status_code == 201
+    assert book(salon, key=key, client_name=None).json() == original.json()
+    assert book(salon, key=key, client_name="Новое").status_code == 409
+    for invalid in (" ", "x" * 151, "secret\x00name"):
+        response = book(salon, client_name=invalid)
+        assert response.status_code == 422 and "secret" not in response.text
+    for field in ("phone", "email", "contact_verified", "client_id"):
+        assert book(salon, **{field: "secret"}).status_code == 422

@@ -8,7 +8,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from app.modules.access.api import Principal, current_user, bearer, private, tenant_db
 from app.modules.access.security import Failure, failure_response
 from app.modules.bookings import service
-from app.modules.bookings.state import Create, ManualCreate, Reschedule, View
+from app.modules.bookings.state import Create, ManagerView, ManualCreate, Reschedule, StaffView, View
 from app.modules.clients.api import authenticate
 from app.modules.clients.models import Guest
 from app.modules.companies.api import Error, Tenant
@@ -40,6 +40,7 @@ def tagged(response: Response, view: View) -> View:
 @router.post("/appointments", status_code=201)
 def create(body: Create, response: Response, tenant: Tenant = tenant_db,
            guest: Guest = Depends(guest_session), key: UUID = Depends(command_key)) -> View:
+    """Имя клиента необязательно и не входит в гостевой ответ."""
     view = service.create(tenant, guest, body, key)
     response.headers["Location"] = f"/api/v1/appointments/{view.id}"
     return tagged(response, view)
@@ -67,14 +68,19 @@ def create_manual(body: ManualCreate, response: Response, user: Principal = Depe
 
 @router.get("/business/appointments")
 def visits(branch_id: UUID | None = None, staff_id: UUID | None = None,
-           user: Principal = Depends(current_user)) -> list[View]:
-    """Владелец видит компанию, менеджер — свои филиалы, мастер — свои визиты."""
+           user: Principal = Depends(current_user)) -> list[ManagerView | StaffView]:
+    """Владелец видит компанию, менеджер — свои филиалы. Оба видят имя, контакт
+    и признак проверки. Мастер видит только имя клиента в своих визитах.
+    """
     return service.business_visits(user, branch_id=branch_id, staff_id=staff_id)
 
 
 @router.get("/business/appointments/{visit_id}")
-def visit(visit_id: UUID, response: Response, user: Principal = Depends(current_user)) -> View:
-    """Визит в текущей области доступа с ETag для изменений."""
+def visit(visit_id: UUID, response: Response,
+          user: Principal = Depends(current_user)) -> ManagerView | StaffView:
+    """Визит с ETag. Имя доступно в пределах прав на визит, контакт и признак
+    проверки — только владельцу и менеджеру назначенного филиала.
+    """
     return tagged(response, service.business_visits(user, visit_id=visit_id)[0])
 
 

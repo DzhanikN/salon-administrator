@@ -35,21 +35,33 @@ class Reschedule(Body):
     starts_at: Start
 
 
-class Create(Body):
+class Reservation(Body):
     branch_id: UUID
     staff_id: UUID
     service_id: UUID
     starts_at: Start
 
 
-class ManualCreate(Create, ContactFields):
-    client_name: str = Field(min_length=1, max_length=150, pattern=r"\S")
+def valid_name(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Invalid name")
+    return value
+
+
+ClientName = Annotated[str, Field(min_length=1, max_length=150, pattern=r"\S"),
+                       AfterValidator(valid_name)]
+
+
+class Create(Reservation):
+    client_name: ClientName | None = None
+
+
+class ManualCreate(Reservation, ContactFields):
+    client_name: ClientName
     in_person: bool = False
 
     @model_validator(mode="after")
     def check_customer(self):
-        if "\x00" in self.client_name:
-            raise ValueError("Invalid name")
         if self.phone and self.email:
             raise ValueError("Choose one channel")
         if not (self.phone or self.email or self.in_person):
@@ -72,6 +84,15 @@ class View(BaseModel):
     duration_minutes: int
     price_kopecks: int
     currency: str
+
+
+class StaffView(View):
+    client_name: str | None
+
+
+class ManagerView(StaffView):
+    contact: str | None
+    contact_verified: bool
 
 
 def record(tenant: Tenant, visit: Appointment, action: str, now: datetime,
