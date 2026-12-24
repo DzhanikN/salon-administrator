@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 
-from app.modules.access.api import Owner, authenticated, bearer, private, tenant_db
+from app.modules.access.api import Principal, current_user, bearer, private, tenant_db
 from app.modules.access.security import Failure, failure_response
 from app.modules.bookings import service
 from app.modules.bookings.state import Create, Reschedule, View
@@ -51,6 +51,19 @@ def get(visit_id: UUID, response: Response, tenant: Tenant = tenant_db,
     return tagged(response, service.get(tenant, guest, visit_id))
 
 
+@router.get("/business/appointments")
+def visits(branch_id: UUID | None = None, staff_id: UUID | None = None,
+           user: Principal = Depends(current_user)) -> list[View]:
+    """Владелец видит компанию, менеджер — свои филиалы, мастер — свои визиты."""
+    return service.business_visits(user, branch_id=branch_id, staff_id=staff_id)
+
+
+@router.get("/business/appointments/{visit_id}")
+def visit(visit_id: UUID, response: Response, user: Principal = Depends(current_user)) -> View:
+    """Визит в текущей области доступа с ETag для изменений."""
+    return tagged(response, service.business_visits(user, visit_id=visit_id)[0])
+
+
 @dataclass
 class Command:
     request: Request
@@ -60,7 +73,7 @@ class Command:
     version: int
     key: UUID
 
-    def execute(self, actor: Guest | Owner, operation: str, body: Reschedule | None = None):
+    def execute(self, actor: Guest | Principal, operation: str, body: Reschedule | None = None):
         view = service.change(self.tenant, actor, self.visit_id, self.version, self.key,
                               operation, body)
         if view is None:
@@ -81,34 +94,39 @@ def modification(request: Request, response: Response, visit_id: UUID,
 versions = {code: {"model": Error} for code in (412, 428)}
 
 
-@router.post("/business/appointments/{visit_id}/confirm", response_model=View, responses=versions)
-def owner_confirm(owner: Owner = Depends(authenticated),
+@router.post("/business/appointments/{visit_id}/confirm", response_model=View, responses=versions,
+             description="Владелец или менеджер своего филиала.")
+def business_confirm(user: Principal = Depends(current_user),
                   command: Command = Depends(modification)):
-    return command.execute(owner, "confirm")
+    return command.execute(user, "confirm")
 
 
-@router.post("/business/appointments/{visit_id}/cancel", response_model=View, responses=versions)
-def owner_cancel(owner: Owner = Depends(authenticated),
+@router.post("/business/appointments/{visit_id}/cancel", response_model=View, responses=versions,
+             description="Владелец или менеджер своего филиала до начала визита.")
+def business_cancel(user: Principal = Depends(current_user),
                  command: Command = Depends(modification)):
-    return command.execute(owner, "cancel")
+    return command.execute(user, "cancel")
 
 
-@router.post("/business/appointments/{visit_id}/reschedule", response_model=View, responses=versions)
-def owner_reschedule(body: Reschedule, owner: Owner = Depends(authenticated),
+@router.post("/business/appointments/{visit_id}/reschedule", response_model=View, responses=versions,
+             description="Владелец или менеджер своего филиала до начала визита.")
+def business_reschedule(body: Reschedule, user: Principal = Depends(current_user),
                      command: Command = Depends(modification)):
-    return command.execute(owner, "reschedule", body)
+    return command.execute(user, "reschedule", body)
 
 
-@router.post("/business/appointments/{visit_id}/complete", response_model=View, responses=versions)
-def owner_complete(owner: Owner = Depends(authenticated),
+@router.post("/business/appointments/{visit_id}/complete", response_model=View, responses=versions,
+             description="Персонал в пределах доступа с окончания подтверждённого визита.")
+def business_complete(user: Principal = Depends(current_user),
                    command: Command = Depends(modification)):
-    return command.execute(owner, "complete")
+    return command.execute(user, "complete")
 
 
-@router.post("/business/appointments/{visit_id}/no-show", response_model=View, responses=versions)
-def owner_no_show(owner: Owner = Depends(authenticated),
+@router.post("/business/appointments/{visit_id}/no-show", response_model=View, responses=versions,
+             description="Персонал в пределах доступа с начала подтверждённого визита.")
+def business_no_show(user: Principal = Depends(current_user),
                   command: Command = Depends(modification)):
-    return command.execute(owner, "no_show")
+    return command.execute(user, "no_show")
 
 
 @router.post("/appointments/{visit_id}/cancel", response_model=View, responses=versions)

@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from tests.owner_support import API, admin, authenticated, client, create, headers
 
@@ -189,11 +189,14 @@ def test_owner_role_rechecked(client, catalog, admin):
     c = catalog
     with admin.begin() as conn:
         conn.execute(text("SELECT set_config('app.company_id', :id, true)"), {"id": c.cid})
-        conn.execute(text("UPDATE member SET role='viewer' WHERE company_id=:id"), {"id": c.cid})
+        with pytest.raises(IntegrityError), conn.begin_nested():
+            conn.execute(text("UPDATE member SET role='viewer' WHERE company_id=:id"), {"id": c.cid})
+        conn.execute(text("UPDATE member SET role='branch_manager' WHERE company_id=:id"),
+                     {"id": c.cid})
     url = BUSINESS + "branches"
-    assert client.get(url, headers=c.auth).status_code == 401
-    assert client.post(url, headers=c.auth, json=BRANCH).status_code == 401
-    assert client.delete(url + "/" + c.branch, headers=c.auth).status_code == 401
+    assert client.get(url, headers=c.auth).json() == []
+    assert client.post(url, headers=c.auth, json=BRANCH).status_code == 403
+    assert client.delete(url + "/" + c.branch, headers=c.auth).status_code == 403
     assert len(c.get("branches")) == 1
 
 

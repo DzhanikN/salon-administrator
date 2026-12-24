@@ -4,7 +4,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.modules.access.api import Owner, event
+from app.modules.access.api import Principal, event
 from app.modules.access.security import Failure, clock, digest
 from app.modules.calendar.service import check_detach, lock_settings, recheck_zones
 from app.modules.catalog.models import Branch, Offering, Service, Staff, StaffBranch
@@ -67,7 +67,7 @@ def set_branches(tenant: Tenant, staff: Staff, branch_ids: list[UUID]) -> bool:
     return current != requested
 
 
-def save(owner: Owner, item, action: str) -> None:
+def save(owner: Principal, item, action: str) -> None:
     try:
         owner.tenant.session.flush()
     except IntegrityError as exc:
@@ -77,7 +77,8 @@ def save(owner: Owner, item, action: str) -> None:
     event(owner.tenant, owner.member, f"catalog.{item.__tablename__}.{action}.{item.id}")
 
 
-def create(owner: Owner, model, body, key: UUID | None):
+def create(owner: Principal, model, body, key: UUID | None):
+    owner.require("admin")
     tenant = owner.tenant
     db = tenant.session
     signature = None
@@ -103,7 +104,8 @@ def create(owner: Owner, model, body, key: UUID | None):
     return detail(tenant, model, item.id)
 
 
-def change(owner: Owner, model, item_id: UUID, changes: dict):
+def change(owner: Principal, model, item_id: UUID, changes: dict):
+    owner.require("admin")
     tenant = owner.tenant
     zone_change = model is Branch and "timezone" in changes
     if zone_change:

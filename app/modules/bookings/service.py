@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
-from app.modules.access.api import Owner
+from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, clock, digest
 from app.modules.bookings.models import Appointment, Result
 from app.modules.bookings.state import Create, Reschedule, View, expire, expire_due, overdue, record
@@ -102,6 +102,35 @@ def get(tenant: Tenant, guest: Guest, visit_id: UUID) -> View:
     return view
 
 
+def business_query(user: Principal, action="visits"):
+    user.require(action)
+    query = select(Appointment).where(Appointment.company_id == user.tenant.company_id)
+    if user.branches is not None:
+        query = query.where(Appointment.branch_id.in_(user.branches))
+    if user.member.staff_id is not None:
+        query = query.where(Appointment.staff_id == user.member.staff_id)
+    return query
+
+
+def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=None):
+    query = business_query(user)
+    for column, value in ((Appointment.id, visit_id), (Appointment.branch_id, branch_id),
+                          (Appointment.staff_id, staff_id)):
+        if value is not None:
+            query = query.where(column == value)
+    db = user.tenant.session
+    now = clock(db)
+    views = []
+    for visit in db.scalars(query.order_by(Appointment.starts_at, Appointment.id)):
+        view = View.model_validate(visit, from_attributes=True)
+        if overdue(visit, now):
+            view.status = "expired"
+        views.append(view)
+    if visit_id and not views:
+        raise Failure(404, "not_found")
+    return views
+
+
 def reschedule_slot(tenant, visit, start):
     db = tenant.session
     offer = offerings(tenant, True, visit.branch_id, visit.service_id, visit.staff_id)
@@ -114,7 +143,7 @@ def reschedule_slot(tenant, visit, start):
     return end
 
 
-def change(tenant: Tenant, actor: Guest | Owner, visit_id: UUID, version: int,
+def change(tenant: Tenant, actor: Guest | Principal, visit_id: UUID, version: int,
            key: UUID, operation: str, body: Reschedule | None = None) -> View | None:
     db = tenant.session
     guest = isinstance(actor, Guest)
@@ -125,6 +154,15 @@ def change(tenant: Tenant, actor: Guest | Owner, visit_id: UUID, version: int,
         raise Failure(403, "forbidden")
     subject = actor.client_id if guest else actor.member.id
     expires = actor.expires_at if guest else actor.login.expires_at
+    if guest:
+        query = select(Appointment).where(Appointment.company_id == tenant.company_id,
+                                          Appointment.client_id == subject)
+    else:
+        query = business_query(actor, operation)
+    query = query.where(Appointment.id == visit_id)
+    staff_id = db.scalar(query.with_only_columns(Appointment.staff_id))
+    if not staff_id:
+        raise Failure(404, "not_found")
     payload = f"{visit_id}:{version}"
     if body:
         payload += ":" + body.model_dump_json()
@@ -132,13 +170,6 @@ def change(tenant: Tenant, actor: Guest | Owner, visit_id: UUID, version: int,
     if result.response:
         return View.model_validate(result.response)
 
-    query = select(Appointment).where(Appointment.company_id == tenant.company_id,
-                                      Appointment.id == visit_id)
-    if guest:
-        query = query.where(Appointment.client_id == subject)
-    staff_id = db.scalar(query.with_only_columns(Appointment.staff_id))
-    if not staff_id:
-        raise Failure(404, "not_found")
     lock_settings(tenant)
     lock_calendar(tenant, staff_id)
     visit = db.scalar(query.with_for_update().execution_options(populate_existing=True))

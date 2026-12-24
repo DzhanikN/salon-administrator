@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header
 
-from app.modules.access.api import Owner, authenticated, private
+from app.modules.access.api import Principal, catalog_reader, owner_only, private
 from app.modules.catalog import commands, schemas
 from app.modules.catalog.models import Branch, Offering, Service, Staff
 from app.modules.catalog.queries import catalog_rows, detail
@@ -11,7 +11,7 @@ from app.modules.companies.api import Error, Tenant, tenant_context
 errors = {status: {"model": Error} for status in (404, 422)}
 public = APIRouter(prefix="/api/v1/public", tags=["catalog"], responses=errors)
 business = APIRouter(
-    prefix="/api/v1/business", tags=["owner catalog"], dependencies=[Depends(private)],
+    prefix="/api/v1/business", tags=["business catalog"], dependencies=[Depends(private)],
     responses={**errors, **{status: {"model": Error} for status in (401, 403, 409)}},
 )
 
@@ -41,26 +41,26 @@ def offerings(branch_id: UUID | None = None, service_id: UUID | None = None,
 
 
 @business.get("/branches", response_model=list[schemas.BranchView])
-def owner_branches(service_id: UUID | None = None, owner: Owner = Depends(authenticated)):
-    return catalog_rows(owner.tenant, Branch, service_id=service_id)
+def owner_branches(service_id: UUID | None = None, owner: Principal = Depends(catalog_reader)):
+    return catalog_rows(owner.tenant, Branch, scope=owner.branches, service_id=service_id)
 
 
 @business.get("/staff", response_model=list[schemas.StaffView])
 def owner_staff(branch_id: UUID | None = None, service_id: UUID | None = None,
-                owner: Owner = Depends(authenticated)):
-    return catalog_rows(owner.tenant, Staff, branch_id=branch_id, service_id=service_id)
+                owner: Principal = Depends(catalog_reader)):
+    return catalog_rows(owner.tenant, Staff, scope=owner.branches, branch_id=branch_id, service_id=service_id)
 
 
 @business.get("/services", response_model=list[schemas.ServiceView])
 def owner_services(branch_id: UUID | None = None, staff_id: UUID | None = None,
-                   owner: Owner = Depends(authenticated)):
-    return catalog_rows(owner.tenant, Service, branch_id=branch_id, staff_id=staff_id)
+                   owner: Principal = Depends(catalog_reader)):
+    return catalog_rows(owner.tenant, Service, scope=owner.branches, branch_id=branch_id, staff_id=staff_id)
 
 
 @business.get("/offerings", response_model=list[schemas.OfferingView])
 def owner_offerings(branch_id: UUID | None = None, service_id: UUID | None = None,
-                    staff_id: UUID | None = None, owner: Owner = Depends(authenticated)):
-    return catalog_rows(owner.tenant, Offering, branch_id=branch_id,
+                    staff_id: UUID | None = None, owner: Principal = Depends(catalog_reader)):
+    return catalog_rows(owner.tenant, Offering, scope=owner.branches, branch_id=branch_id,
                         service_id=service_id, staff_id=staff_id)
 
 
@@ -73,20 +73,20 @@ def register_resource(path, model, create_schema, patch_schema, owner_view, publ
         return detail(tenant, model, item_id, public=True)
 
     @business.get(item_path, response_model=owner_view)
-    def owner_item(item_id: UUID, owner: Owner = Depends(authenticated)):
-        return detail(owner.tenant, model, item_id)
+    def owner_item(item_id: UUID, owner: Principal = Depends(catalog_reader)):
+        return detail(owner.tenant, model, item_id, scope=owner.branches)
 
     @business.post(path, status_code=201, response_model=owner_view)
-    def create_item(body: create_schema, owner: Owner = Depends(authenticated),
+    def create_item(body: create_schema, owner: Principal = Depends(owner_only),
                     idempotency_key: UUID | None = Header(default=None)):
         return commands.create(owner, model, body, idempotency_key)
 
     @business.patch(item_path, response_model=owner_view)
-    def update_item(item_id: UUID, body: patch_schema, owner: Owner = Depends(authenticated)):
+    def update_item(item_id: UUID, body: patch_schema, owner: Principal = Depends(owner_only)):
         return commands.change(owner, model, item_id, body.model_dump(exclude_unset=True))
 
     @business.delete(item_path, status_code=204)
-    def archive_item(item_id: UUID, owner: Owner = Depends(authenticated)) -> None:
+    def archive_item(item_id: UUID, owner: Principal = Depends(owner_only)) -> None:
         commands.change(owner, model, item_id, {"active": False})
 
 

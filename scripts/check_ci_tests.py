@@ -6,6 +6,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
+    "test_manager_scope_and_replay",
+    "test_staff_permissions",
+    "test_invitation_and_reset",
     "test_atomic_replay_and_snapshot",
     "test_rollback_and_late_confirmation",
     "test_once_and_isolation",

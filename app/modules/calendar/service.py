@@ -39,15 +39,23 @@ def staff_rules(tenant: Tenant, staff_id: UUID):
     return select(Rule).where(Rule.company_id == tenant.company_id, Rule.staff_id == staff_id)
 
 
-def get_schedule(tenant: Tenant, staff_id: UUID) -> Schedule:
+def get_schedule(tenant: Tenant, staff_id: UUID, scope: list[UUID] | None = None) -> Schedule:
     if not tenant.session.get(Staff, (tenant.company_id, staff_id)):
         raise Failure(404, "not_found")
-    rules = tenant.session.scalars(staff_rules(tenant, staff_id).order_by(
+    query = staff_rules(tenant, staff_id)
+    if scope is not None:
+        query = query.where(or_(Rule.branch_id.is_(None), Rule.branch_id.in_(scope)))
+    rules = tenant.session.scalars(query.order_by(
         Rule.valid_from, Rule.branch_id, Rule.weekday, Rule.local_start, Rule.id,
     )).all()
+    exceptions = [ExceptionView.model_validate(r) for r in rules if r.kind != "regular"]
+    if scope is not None:
+        for item in exceptions:
+            if item.kind in ("vacation", "sick_leave"):
+                item.kind = "day_off"
     return Schedule(
         shifts=[Shift.model_validate(r) for r in rules if r.kind == "regular"],
-        exceptions=[ExceptionView.model_validate(r) for r in rules if r.kind != "regular"],
+        exceptions=exceptions,
     )
 
 

@@ -9,7 +9,7 @@ from app.modules.companies.api import Tenant
 from app.modules.companies.models import CompanyProfile
 
 
-def offerings(tenant: Tenant, public: bool, branch_id=None, service_id=None, staff_id=None):
+def offerings(tenant: Tenant, public: bool, branch_id=None, service_id=None, staff_id=None, *, scope=None):
     query = (
         select(
             Offering.id, Offering.active, Offering.branch_id, Offering.staff_id, Offering.service_id,
@@ -28,6 +28,8 @@ def offerings(tenant: Tenant, public: bool, branch_id=None, service_id=None, sta
     )
     if public:
         query = query.where(Offering.active, Service.active, StaffBranch.active, Staff.active, Branch.active)
+    if scope is not None:
+        query = query.where(Offering.branch_id.in_(scope), StaffBranch.active)
     for column, value in ((Offering.branch_id, branch_id), (Offering.service_id, service_id),
                           (Offering.staff_id, staff_id)):
         if value is not None:
@@ -47,9 +49,11 @@ def staff_links(tenant: Tenant, public: bool):
 
 
 def catalog_rows(tenant: Tenant, model, *, public=False, item_id: UUID | None = None,
-                 branch_id=None, service_id=None, staff_id=None):
+                 branch_id=None, service_id=None, staff_id=None, scope=None):
+    if scope is not None and branch_id is not None and branch_id not in scope:
+        return []
     if model is Offering:
-        query = offerings(tenant, public, branch_id, service_id, staff_id)
+        query = offerings(tenant, public, branch_id, service_id, staff_id, scope=scope)
     elif model is Branch:
         query = select(
             Branch.id, Branch.active, Branch.name, Branch.address, Branch.phone, Branch.email,
@@ -57,12 +61,12 @@ def catalog_rows(tenant: Tenant, model, *, public=False, item_id: UUID | None = 
             func.coalesce(Branch.timezone, CompanyProfile.timezone).label("timezone"),
         ).join(CompanyProfile, CompanyProfile.company_id == Branch.company_id)
         if service_id:
-            matches = offerings(tenant, public, service_id=service_id).subquery()
+            matches = offerings(tenant, public, service_id=service_id, scope=scope).subquery()
             query = query.where(Branch.id.in_(select(matches.c.branch_id)))
     elif model is Staff:
         query = select(Staff.id, Staff.active, Staff.name, Staff.description)
         if service_id:
-            matches = offerings(tenant, public, branch_id, service_id).subquery()
+            matches = offerings(tenant, public, branch_id, service_id, scope=scope).subquery()
             query = query.where(Staff.id.in_(select(matches.c.staff_id)))
         elif branch_id:
             links = staff_links(tenant, public).where(StaffBranch.branch_id == branch_id).subquery()
@@ -70,13 +74,20 @@ def catalog_rows(tenant: Tenant, model, *, public=False, item_id: UUID | None = 
     elif model is Service:
         query = select(Service.id, Service.active, Service.name, Service.description,
                        Service.duration_minutes, Service.base_price_kopecks)
-        if branch_id or staff_id:
-            matches = offerings(tenant, public, branch_id, staff_id=staff_id).subquery()
+        if branch_id or staff_id or scope is not None:
+            matches = offerings(tenant, public, branch_id, staff_id=staff_id, scope=scope).subquery()
             query = query.where(Service.id.in_(select(matches.c.service_id)))
     else:
         raise TypeError("Unknown catalog model")
 
     query = query.where(model.company_id == tenant.company_id)
+    if scope is not None:
+        if model is Branch:
+            query = query.where(Branch.id.in_(scope))
+        elif model is Staff:
+            query = query.where(Staff.id.in_(select(StaffBranch.staff_id).where(
+                StaffBranch.company_id == tenant.company_id, StaffBranch.active,
+                StaffBranch.branch_id.in_(scope))))
     if public:
         query = query.where(model.active)
     if item_id is not None:
@@ -86,6 +97,8 @@ def catalog_rows(tenant: Tenant, model, *, public=False, item_id: UUID | None = 
     if model is Staff and rows:
         branches = defaultdict(list)
         links = staff_links(tenant, public).where(StaffBranch.staff_id.in_([r["id"] for r in rows]))
+        if scope is not None:
+            links = links.where(StaffBranch.branch_id.in_(scope))
         for person, branch in tenant.session.execute(links.order_by(StaffBranch.branch_id)):
             branches[person].append(branch)
         for row in rows:
@@ -93,8 +106,8 @@ def catalog_rows(tenant: Tenant, model, *, public=False, item_id: UUID | None = 
     return rows
 
 
-def detail(tenant: Tenant, model, item_id: UUID, public=False):
-    rows = catalog_rows(tenant, model, public=public, item_id=item_id)
+def detail(tenant: Tenant, model, item_id: UUID, public=False, scope=None):
+    rows = catalog_rows(tenant, model, public=public, item_id=item_id, scope=scope)
     if not rows:
         raise Failure(404, "not_found")
     return rows[0]

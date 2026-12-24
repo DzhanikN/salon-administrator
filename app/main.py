@@ -13,7 +13,7 @@ from app.health import router
 from app.modules.companies import api as companies
 from app.modules.catalog import api as catalog
 from app.modules.calendar import api as calendar
-from app.modules.access import api as access, registration
+from app.modules.access import api as access, registration, team
 from app.modules.access.security import Failure, failure_response, invalid_input
 from app.modules.delivery.email import EmailDelivery, TestMailbox
 
@@ -41,7 +41,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
         finally:
             engine.dispose()
 
-    app = FastAPI(title="Salon Administrator", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Salon Administrator", version="0.2.0", lifespan=lifespan)
     app.include_router(router)
     app.include_router(clients.router)
     app.include_router(bookings.router)
@@ -52,6 +52,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
     app.include_router(calendar.business)
     app.include_router(registration.router)
     app.include_router(access.router)
+    app.include_router(team.router)
     app.add_exception_handler(Failure, failure_response)
     app.add_exception_handler(RequestValidationError, invalid_input)
     app.add_exception_handler(companies.CompanyNotFound, companies.not_found)

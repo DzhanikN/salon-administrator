@@ -66,6 +66,11 @@ class CurrentUser(BaseModel):
     company_id: UUID
     email: str
     role: str
+    staff_id: UUID | None
+    branch_ids: list[UUID] | None
+
+
+class OwnerUser(CurrentUser):
     trial_start: datetime
     trial_end: datetime
     trial_active: bool

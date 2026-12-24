@@ -1,0 +1,226 @@
+import secrets
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from tests.owner_support import API, admin, authenticated, client, login
+from tests.test_bookings import book, confirm, parse, pytestmark, salon
+from tests.test_calendar import TUESDAY, add, c, exception, replace, shift
+from tests.test_catalog import BRANCH, BUSINESS, SERVICE, Catalog
+from tests.test_guest import parallel
+from tests.test_lifecycle import change, set_time
+
+INVITE = BUSINESS + "invitations"
+ACCEPT = API + "/auth/invitations/accept"
+MEMBERS = BUSINESS + "members"
+VISITS = BUSINESS + "appointments"
+RESET = API + "/auth/password-resets"
+
+
+def invitation(c, role="staff"):
+    data = {"role": role, "email": f"{uuid4().hex}@example.org"}
+    if role == "staff":
+        data["staff_id"] = c.staff
+    else:
+        data["branch_ids"] = [c.branch]
+    return data
+
+
+def issue(c, data):
+    response = c.http.post(INVITE, headers=c.auth, json=data)
+    assert response.status_code == 201
+    mail = c.http.app.state.mail.messages[-1]
+    assert mail.purpose == "invite" and mail.recipient == data["email"]
+    assert mail.host == c.public["Host"]
+    token = mail.token.get_secret_value()
+    assert token not in response.text
+    return MEMBERS + "/" + response.json()["id"], dict(
+        token=token, password=secrets.token_urlsafe(24))
+
+
+def enroll(c, role):
+    data = invitation(c, role)
+    path, body = issue(c, data)
+    assert c.http.post(ACCEPT, headers=c.public, json=body).status_code == 204
+    auth = authenticated(c.http, c.slug, dict(email=data["email"], password=body["password"]))
+    profile = c.http.get(API + "/me", headers=auth).json()
+    assert profile["role"] == role
+    assert not any(key.startswith("trial_") for key in profile)
+    return path, auth
+
+
+def test_invitation_and_reset(salon, admin):
+    c = salon
+    http = c.http
+    other = Catalog(http).populate()
+    data = invitation(c)
+    for fields, code in [({"role": "owner"}, 422), ({"active": True}, 422),
+                         ({"staff_id": other.staff}, 404), ({"branch_ids": [other.branch]}, 404)]:
+        assert http.post(INVITE, json={**data, **fields}, headers=c.auth).status_code == code
+    path, expired = issue(c, data)
+    with admin.begin() as db:
+        db.execute(text("UPDATE member SET invite_until=now() WHERE email=:email"),
+                   {"email": data["email"]})
+    assert http.post(ACCEPT, headers=c.public, json=expired).status_code == 400
+    _, old = issue(c, data)
+    _, body = issue(c, data)
+    creds = dict(email=data["email"], password=body["password"])
+    assert login(http, c.slug, creds).status_code == 401
+    assert http.post(ACCEPT, headers=c.public, json=old).status_code == 400
+    assert http.post(ACCEPT, headers=other.public, json=body).status_code == 400
+    assert http.post(ACCEPT, headers=c.public, json=dict(body, role="owner")).status_code == 422
+    assert http.post(RESET + "/confirm", headers=c.public, json=body).status_code == 400
+    answers = parallel(*[lambda: http.post(ACCEPT, headers=c.public, json=body)] * 2)
+    assert sorted(r.status_code for r in answers) == [204, 400]
+    assert http.post(INVITE, headers=c.auth, json=invitation(c)).status_code == 409
+    session = authenticated(http, c.slug, creds)
+
+    def reset():
+        assert http.post(RESET, headers=c.public, json={"email": data["email"]}).status_code == 202
+        mail = http.app.state.mail.messages[-1]
+        assert mail.purpose == "reset"
+        return dict(token=mail.token.get_secret_value(), password=secrets.token_urlsafe(24))
+
+    new = reset()
+    assert http.post(RESET + "/confirm", headers=c.public, json=new).status_code == 204
+    assert http.get(API + "/me", headers=session).status_code == 401
+    creds["password"] = new["password"]
+    sessions = [authenticated(http, c.slug, creds) for _ in range(2)]
+    pending = reset()
+    assert http.delete(path, headers=other.auth).status_code == 404
+    for _ in range(2):
+        assert http.delete(path, headers=c.auth).status_code == 204
+    assert http.post(RESET + "/confirm", headers=c.public, json=pending).status_code == 400
+    assert login(http, c.slug, creds).status_code == 401
+    _, revoked = issue(c, data)
+    assert http.delete(path, headers=c.auth).status_code == 204
+    assert http.post(ACCEPT, headers=c.public, json=revoked).status_code == 400
+    _, fresh = issue(c, data)
+    assert http.post(ACCEPT, headers=c.public, json=fresh).status_code == 204
+    for auth in sessions:
+        assert http.get(API + "/me", headers=auth).status_code == 401
+
+
+def test_manager_scope_and_replay(salon):
+    c = salon
+    http = c.http
+    second = c.add("branches", BRANCH)["id"]
+    c.patch("staff/" + c.staff, {"branch_ids": [c.branch, second]})
+    service = c.add("services", SERVICE)["id"]
+    offer = c.add("offerings", dict(c.triple, branch_id=second, service_id=service))["id"]
+    replace(c, shift(c.branch, end="12:00"), shift(second, "12:00", "15:00"))
+    add(c, exception("sick_leave", TUESDAY))
+    c.patch("profile", {"manual_confirmation": True})
+    a = book(c).json()
+    b = book(c, start="12:00", branch_id=second, service_id=service).json()
+    path, auth = enroll(c, "branch_manager")
+
+    def get(resource, **params):
+        return http.get(BUSINESS + resource, headers=auth, params=params)
+
+    assert get("appointments").json() == [a]
+    assert get("staff").json()[0]["branch_ids"] == [c.branch]
+    assert get("staff", service_id=service).json() == []
+    assert get("services", branch_id=second).json() == []
+    for resource, hidden in [("branches", second), ("services", service), ("offerings", offer),
+                             ("appointments", b["id"])]:
+        assert len(get(resource).json()) == 1
+        assert get(resource + "/" + hidden).status_code == 404
+    schedule = http.get(c.path + "schedule", headers=auth).json()
+    assert len(schedule["shifts"]) == 1
+    assert schedule["exceptions"][0]["kind"] == "day_off"
+    own = http.get(c.path + "schedule", headers=c.auth).json()
+    assert own["exceptions"][0]["kind"] == "sick_leave"
+    assert http.put(c.path + "schedule", headers=auth, json={"shifts": []}).status_code == 403
+    assert http.post(BUSINESS + "branches", headers=auth, json=BRANCH).status_code == 403
+    assert http.put(path + "/branches", headers=auth, json={"branch_ids": [second]}).status_code == 403
+    assert confirm(c, b, auth=auth).status_code == 404
+    key = uuid4()
+    confirmed = confirm(c, a, key=key, auth=auth)
+    assert confirmed.status_code == 200
+    assert confirm(c, a, key=key, auth=auth).json() == confirmed.json()
+    assert http.put(path + "/branches", headers=c.auth, json={"branch_ids": [second]}).status_code == 200
+    assert confirm(c, a, key=key, auth=auth).status_code == 404
+    assert get("appointments").json() == [b]
+    moved = change(c, b, "reschedule", "13:00", owner=True, who=auth).json()
+    assert moved["status"] == "pending"
+    assert change(c, moved, owner=True, who=auth).json()["status"] == "cancelled"
+    assert http.delete(path, headers=c.auth).status_code == 204
+    assert get("appointments").status_code == 401
+
+
+def test_staff_permissions(salon, admin, monkeypatch):
+    c = salon
+    http = c.http
+    path, auth = enroll(c, "staff")
+    other = c.add("staff", {"name": "Б", "branch_ids": [c.branch]})["id"]
+    c.add("offerings", dict(c.triple, staff_id=other))
+    schedule = BUSINESS + f"staff/{other}/schedule"
+    assert http.put(schedule, headers=c.auth, json={"shifts": [shift(c.branch)]}).status_code == 200
+    hidden = book(c, staff_id=other).json()
+    a, b = book(c).json(), book(c, start="10:00").json()
+    assert http.get(VISITS, headers=auth).json() == [a, b]
+    assert len(http.get(VISITS, headers=c.auth).json()) == 3
+    assert http.get(VISITS + "/" + a["id"], headers=auth).headers["etag"] == '"1"'
+    assert http.get(VISITS + "/" + hidden["id"], headers=auth).status_code == 404
+    assert http.get(VISITS, headers={**auth, **Catalog(http).public}).status_code == 401
+    assert http.get(schedule, headers=auth).status_code == 404
+    assert http.get(c.path + "schedule", headers=auth).status_code == 200
+    for resource in ("profile", "members", "staff", "services", "offerings", "branches"):
+        assert http.get(BUSINESS + resource, headers=auth).status_code == 403
+    assert http.post(INVITE, headers=auth, json=invitation(c, "branch_manager")).status_code == 403
+    assert http.delete(path, headers=auth).status_code == 403
+    for op in ("confirm", "cancel", "reschedule"):
+        assert change(c, a, op, owner=True, who=auth).status_code == 403
+    assert change(c, hidden, "complete", owner=True, who=auth).status_code == 404
+    assert change(c, a, "complete", owner=True, who=auth).status_code == 409
+    set_time(c, admin, monkeypatch, parse(b["starts_at"]))
+    assert change(c, a, "complete", owner=True, who=auth).json()["status"] == "completed"
+    assert change(c, b, "no-show", owner=True, who=auth).json()["status"] == "no_show"
+
+
+def test_staff_branch_scope_and_rls(salon):
+    c = salon
+    other = Catalog(c.http).populate()
+    second = c.add("branches", BRANCH)["id"]
+    path, auth = enroll(c, "staff")
+    url = path + "/branches"
+    assert c.http.put(url, headers=c.auth, json={"branch_ids": [second]}).status_code == 404
+    c.patch("staff/" + c.staff, {"branch_ids": [c.branch, second]})
+    assert c.http.put(url, headers=c.auth, json={"branch_ids": [second]}).status_code == 200
+    assert c.http.get(c.path + "schedule", headers=auth).json()["shifts"] == []
+    visit = book(c).json()
+    assert c.http.get(VISITS, headers=auth).json() == []
+    assert change(c, visit, "no-show", owner=True, who=auth).status_code == 404
+    assert c.http.put(url, headers=c.auth, json={"branch_ids": [other.branch]}).status_code == 404
+    c.patch("staff/" + c.staff, {"branch_ids": [c.branch]})
+    assert c.http.get(c.path + "schedule", headers=auth).status_code == 404
+    assert c.http.get(API + "/me", headers=auth).json()["branch_ids"] == []
+    engine = c.http.app.state.engine
+    with engine.connect() as db:
+        count = text("SELECT count(*) FROM member_branch")
+        assert db.scalar(count) == 0
+        for cid, expected in [(other.cid, 0), (c.cid, 1)]:
+            db.execute(text("SELECT set_config('app.company_id', :id, true)"), {"id": cid})
+            assert db.scalar(count) == expected
+            db.commit()
+            assert db.scalar(count) == 0
+        db.execute(text("SELECT set_config('app.company_id', :id, true)"), {"id": c.cid})
+        with pytest.raises(IntegrityError):
+            db.execute(text("INSERT INTO member_branch VALUES (:cid, :member, :branch)"),
+                       {"cid": c.cid, "member": path.split("/")[-1], "branch": other.branch})
+
+
+def test_team_openapi():
+    from app.main import create_app
+
+    schema = create_app().openapi()
+    for path, method in [(MEMBERS, "get"), (MEMBERS + "/{member_id}", "delete"),
+                         (MEMBERS + "/{member_id}/branches", "put"), (INVITE, "post"),
+                         (VISITS, "get"), (VISITS + "/{visit_id}", "get")]:
+        operation = schema["paths"][path][method]
+        assert operation["security"]
+        assert {"401", "403", "404"} <= operation["responses"].keys()
+    assert "204" in schema["paths"][ACCEPT]["post"]["responses"]

@@ -49,8 +49,9 @@ def client(admin):
                              {"id": str(company_id)})
                 for table in ("appointment_outbox", "appointment_result", "appointment_history",
                               "appointment", "guest_session", "guest_challenge", "client",
+                              "member_branch", "owner_event", "login_session", "member",
                               "calendar_rule", "offering", "staff_branch", "staff", "branch", "service",
-                              "owner_event", "login_session", "member", "trial", "company_profile"):
+                              "trial", "company_profile"):
                     conn.execute(text(f"DELETE FROM {table} WHERE company_id=:id"), {"id": company_id})
                 conn.execute(text("DELETE FROM company WHERE id=:id"), {"id": company_id})
 
