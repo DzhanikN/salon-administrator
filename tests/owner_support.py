@@ -48,7 +48,8 @@ def client(admin):
                 conn.execute(text("SELECT set_config('app.company_id', :id, true)"),
                              {"id": str(company_id)})
                 for table in ("appointment_outbox", "appointment_result", "appointment_history",
-                              "appointment", "guest_session", "guest_challenge", "client",
+                              "appointment", "account_session", "client_account",
+                              "guest_session", "guest_challenge", "client",
                               "member_branch", "owner_event", "login_session", "member",
                               "calendar_rule", "offering", "staff_branch", "staff", "branch", "service",
                               "trial", "company_profile"):

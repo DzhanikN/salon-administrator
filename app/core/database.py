@@ -34,7 +34,7 @@ def verify_runtime_role(connection, _record) -> None:
                    AND relname IN ('company', 'company_profile', 'member', 'login_session',
                                    'registration', 'auth_attempt', 'trial', 'plan_version', 'owner_event',
                                    'branch', 'staff', 'service', 'staff_branch', 'offering', 'calendar_rule',
-                                   'client', 'guest_session', 'guest_challenge', 'appointment',
+                                   'client_account', 'account_session', 'client', 'guest_session', 'guest_challenge', 'appointment',
                                    'appointment_result', 'appointment_history', 'appointment_outbox')
                )
             FROM pg_roles r WHERE rolname = current_user

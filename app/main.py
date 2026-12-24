@@ -6,8 +6,8 @@ from fastapi.exceptions import RequestValidationError
 
 from app.core.config import Settings
 from app.core.database import build_engine
-from app.modules.bookings import api as bookings
-from app.modules.clients import api as clients
+from app.modules.bookings import account as account_visits, api as bookings
+from app.modules.clients import account, api as clients
 from app.modules.delivery.guest import TestChannel
 from app.health import router
 from app.modules.companies import api as companies
@@ -22,6 +22,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings()
+        app.state.production = config.app_env == "production"
         app.state.base_domain = config.base_domain
         if config.app_env not in {"development", "test"}:
             if mail is None or isinstance(mail, TestMailbox):
@@ -41,9 +42,11 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
         finally:
             engine.dispose()
 
-    app = FastAPI(title="Salon Administrator", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Salon Administrator", version="0.3.0", lifespan=lifespan)
     app.include_router(router)
     app.include_router(clients.router)
+    app.include_router(account.router)
+    app.include_router(account_visits.router)
     app.include_router(bookings.router)
     app.include_router(companies.router)
     app.include_router(catalog.public)

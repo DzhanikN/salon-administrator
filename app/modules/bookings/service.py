@@ -13,7 +13,8 @@ from app.modules.bookings.state import (
 )
 from app.modules.calendar.service import MAX_RANGE, available_slots, lock_calendar, lock_settings
 from app.modules.catalog.queries import offerings
-from app.modules.clients.models import Client, Guest
+from app.modules.clients.api import Code, consume_code
+from app.modules.clients.models import AccountSession, Client, Guest
 from app.modules.companies.api import Tenant
 from app.modules.companies.models import CompanyProfile
 from app.modules.subscriptions.models import trial_status
@@ -44,12 +45,16 @@ def save(tenant, result, view):
     return view
 
 
-def create(tenant: Tenant, guest: Guest, body: Create, key: UUID) -> View:
-    if guest.company_id != tenant.company_id:
+def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUID) -> View:
+    if actor.company_id != tenant.company_id:
         raise Failure(404, "not_found")
-    return _reserve(tenant, body, key, guest.client_id, guest.expires_at,
-                    Appointment(source="online", client_id=guest.client_id, guest_digest=guest.digest,
-                                client_name=body.client_name.strip() if body.client_name else None))
+    visit = Appointment(
+        source="online", client_id=actor.client_id,
+        guest_digest=actor.digest if isinstance(actor, Guest) else None,
+        account_id=actor.client_id if isinstance(actor, AccountSession) else None,
+        client_name=body.client_name.strip() if body.client_name else None,
+    )
+    return _reserve(tenant, body, key, actor.client_id, actor.expires_at, visit)
 
 
 def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
@@ -65,10 +70,14 @@ def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expire
              visit: Appointment) -> View:
     db = tenant.session
     operation = "create_manual" if visit.source == "manual" else "create"
+    if visit.account_id:
+        operation = "account_create"
     # Старые онлайн-команды не содержали client_name. Ручные сохраняют null-поля.
     payload = body.model_dump_json(exclude_none=visit.source == "online")
     result = command(tenant, subject, operation, key, payload, expires_at)
     if result.response:
+        if visit.source == "online":
+            require_access(tenant, subject, visit.account_id, result.appointment_id)
         return View.model_validate(result.response)
     lock_settings(tenant)
     lock_calendar(tenant, body.staff_id)
@@ -114,17 +123,78 @@ def persist(tenant, result, visit, action, now, subject):
     return save(tenant, result, view)
 
 
-def get(tenant: Tenant, guest: Guest, visit_id: UUID) -> View:
-    visit = tenant.session.scalar(select(Appointment).where(
-        Appointment.company_id == tenant.company_id, Appointment.id == visit_id,
-        Appointment.client_id == guest.client_id,
-    ))
+def customer_query(tenant: Tenant, client_id: UUID, account_id: UUID | None):
+    return select(Appointment).where(
+        Appointment.company_id == tenant.company_id, Appointment.client_id == client_id,
+        Appointment.account_id == account_id,
+    )
+
+
+def require_access(tenant, client_id, account_id, visit_id):
+    query = customer_query(tenant, client_id, account_id).where(Appointment.id == visit_id)
+    if not tenant.session.scalar(query.with_for_update(read=True)):
+        raise Failure(404, "not_found")
+
+
+def get(tenant: Tenant, guest: Guest | AccountSession, visit_id: UUID) -> View:
+    if guest.company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    account_id = guest.client_id if isinstance(guest, AccountSession) else None
+    visit = tenant.session.scalar(customer_query(tenant, guest.client_id, account_id).where(
+        Appointment.id == visit_id))
     if not visit:
         raise Failure(404, "not_found")
     view = View.model_validate(visit, from_attributes=True)
     if overdue(visit, clock(tenant.session)):
         view.status = "expired"
     return view
+
+
+def account_visits(tenant: Tenant, session: AccountSession, period: str, limit: int, offset: int):
+    if session.company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    now = clock(tenant.session)
+    query = customer_query(tenant, session.client_id, session.client_id)
+    start = Appointment.starts_at
+    if period == "past":
+        query = query.where(start < now).order_by(start.desc(), Appointment.id.desc())
+    else:
+        query = query.where(start >= now).order_by(start, Appointment.id)
+    items = []
+    for visit in tenant.session.scalars(query.offset(offset).limit(limit)):
+        view = View.model_validate(visit, from_attributes=True)
+        if overdue(visit, now):
+            view.status = "expired"
+        items.append(view)
+    return items
+
+
+def claimable(tenant: Tenant, session: AccountSession, visit_id: UUID, *, lock=False):
+    if session.company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    query = customer_query(tenant, session.client_id, None).where(
+        Appointment.id == visit_id, Appointment.source == "online",
+        Appointment.guest_digest.is_not(None),
+    )
+    visit = tenant.session.scalar(query.with_for_update() if lock else query)
+    if not visit:
+        raise Failure(404, "not_found")
+    if clock(tenant.session) >= session.expires_at:
+        raise Failure(401, "invalid_session")
+    return visit
+
+
+def link_guest_visit(tenant: Tenant, session: AccountSession, visit_id: UUID,
+                     body: Code, key: bytes) -> Failure | None:
+    if session.company_id != tenant.company_id:
+        raise Failure(404, "not_found")
+    client = tenant.session.get(Client, (tenant.company_id, session.client_id))
+    result = consume_code(key, tenant, body, f"claim:{visit_id}", client.contact)
+    if isinstance(result, Failure):
+        return result
+    visit = claimable(tenant, session, visit_id, lock=True)
+    visit.account_id = session.client_id
+    return None
 
 
 def business_query(user: Principal, action="visits"):
@@ -179,20 +249,20 @@ def reschedule_slot(tenant, visit, start):
     return end
 
 
-def change(tenant: Tenant, actor: Guest | Principal, visit_id: UUID, version: int,
+def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: UUID, version: int,
            key: UUID, operation: str, body: Reschedule | None = None) -> View | None:
     db = tenant.session
-    guest = isinstance(actor, Guest)
-    company_id = actor.company_id if guest else actor.member.company_id
+    customer = isinstance(actor, (Guest, AccountSession))
+    company_id = actor.company_id if customer else actor.member.company_id
     if company_id != tenant.company_id:
         raise Failure(404, "not_found")
-    if guest and operation not in ("cancel", "reschedule"):
+    if customer and operation not in ("cancel", "reschedule"):
         raise Failure(403, "forbidden")
-    subject = actor.client_id if guest else actor.member.id
-    expires = actor.expires_at if guest else actor.login.expires_at
-    if guest:
-        query = select(Appointment).where(Appointment.company_id == tenant.company_id,
-                                          Appointment.client_id == subject)
+    subject = actor.client_id if customer else actor.member.id
+    expires = actor.expires_at if customer else actor.login.expires_at
+    account = isinstance(actor, AccountSession)
+    if customer:
+        query = customer_query(tenant, subject, subject if account else None)
     else:
         query = business_query(actor, operation)
     query = query.where(Appointment.id == visit_id)
@@ -202,8 +272,11 @@ def change(tenant: Tenant, actor: Guest | Principal, visit_id: UUID, version: in
     payload = f"{visit_id}:{version}"
     if body:
         payload += ":" + body.model_dump_json()
-    result = command(tenant, subject, operation, key, payload, expires)
+    scope = "account_" + operation if account else operation
+    result = command(tenant, subject, scope, key, payload, expires)
     if result.response:
+        if customer:
+            require_access(tenant, subject, subject if account else None, visit_id)
         return View.model_validate(result.response)
 
     lock_settings(tenant)
@@ -225,7 +298,7 @@ def change(tenant: Tenant, actor: Guest | Principal, visit_id: UUID, version: in
         raise Failure(409, "invalid_transition")
 
     if operation in ("cancel", "reschedule"):
-        cutoff = timedelta(minutes=profile.client_cutoff_minutes if guest else 0)
+        cutoff = timedelta(minutes=profile.client_cutoff_minutes if customer else 0)
         if visit.starts_at - now <= cutoff:
             raise Failure(409, "change_deadline")
         if operation == "cancel":

@@ -10,7 +10,7 @@ from app.modules.access.security import Failure, failure_response
 from app.modules.bookings import service
 from app.modules.bookings.state import Create, ManagerView, ManualCreate, Reschedule, StaffView, View
 from app.modules.clients.api import authenticate
-from app.modules.clients.models import Guest
+from app.modules.clients.models import AccountSession, Guest
 from app.modules.companies.api import Error, Tenant
 
 router = APIRouter(
@@ -93,7 +93,7 @@ class Command:
     version: int
     key: UUID
 
-    def execute(self, actor: Guest | Principal, operation: str, body: Reschedule | None = None):
+    def execute(self, actor: Guest | AccountSession | Principal, operation: str, body: Reschedule | None = None):
         view = service.change(self.tenant, actor, self.visit_id, self.version, self.key,
                               operation, body)
         if view is None:

@@ -41,3 +41,27 @@ class Guest(Base):
     client_id: Mapped[UUID]
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked: Mapped[bool]
+
+
+class Account(Base):
+    __tablename__ = "client_account"
+    __table_args__ = (ForeignKeyConstraint(
+        ["company_id", "client_id"], ["client.company_id", "client.id"]
+    ),)
+
+    company_id: Mapped[UUID] = mapped_column(primary_key=True)
+    client_id: Mapped[UUID] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AccountSession(Base):
+    __tablename__ = "account_session"
+    __table_args__ = (ForeignKeyConstraint(
+        ["company_id", "client_id"], ["client_account.company_id", "client_account.client_id"]
+    ),)
+
+    company_id: Mapped[UUID] = mapped_column(primary_key=True)
+    digest: Mapped[str] = mapped_column(primary_key=True)
+    client_id: Mapped[UUID]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked: Mapped[bool] = mapped_column(server_default="false")
