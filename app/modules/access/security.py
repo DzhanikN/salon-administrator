@@ -50,22 +50,25 @@ async def invalid_input(request: Request, exc: Exception) -> JSONResponse:
     return failure_response(request, Failure(422, "invalid_input"))
 
 
-def throttle(request: Request, operation: str, account: str | None = None) -> None:
+def throttle(request: Request, operation: str, account: str | None = None, *,
+             platform: bool = False) -> None:
     """Счётчик фиксируется до основной транзакции, включая ошибочные попытки."""
     source = request.client.host if request.client else "unknown"
     limits = [(f"{operation}:ip:{source}", 60)]
     if account:
         limits.append((f"{operation}:account:{account}", 5))
-    with request.app.state.engine.begin() as conn:
+    engine = request.app.state.platform if platform else request.app.state.engine
+    table = "platform_attempt" if platform else "auth_attempt"
+    with engine.begin() as conn:
         for key, maximum in limits:
-            count = conn.scalar(text("""
-                INSERT INTO auth_attempt(bucket, until, count)
+            count = conn.scalar(text(f"""
+                INSERT INTO {table}(bucket, until, count)
                 VALUES (:bucket, now() + interval '15 minutes', 1)
                 ON CONFLICT (bucket) DO UPDATE SET
-                    count = CASE WHEN auth_attempt.until <= now() THEN 1
-                                 ELSE auth_attempt.count + 1 END,
-                    until = CASE WHEN auth_attempt.until <= now() THEN excluded.until
-                                 ELSE auth_attempt.until END
+                    count = CASE WHEN {table}.until <= now() THEN 1
+                                 ELSE {table}.count + 1 END,
+                    until = CASE WHEN {table}.until <= now() THEN excluded.until
+                                 ELSE {table}.until END
                 RETURNING count
             """), {"bucket": digest(key)})
             if count > maximum:

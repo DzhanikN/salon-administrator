@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID
 
+from sqlalchemy import BigInteger, Boolean, Column, ForeignKeyConstraint, Integer, String, Table, Uuid
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -37,4 +38,42 @@ def start_trial(db: Session, company_id: UUID, plan: Plan, now: datetime) -> Tri
     trial = Trial(company_id=company_id, plan=plan.code, starts_at=now,
                   ends_at=now + timedelta(days=plan.trial_days))
     db.add(trial)
+    db.flush()
+    warnings(db, company_id, trial.starts_at, trial.ends_at)
     return trial
+
+
+tariff = Table(
+    "tariff", Base.metadata,
+    Column("code", String, primary_key=True),
+    Column("version", Integer, primary_key=True),
+    Column("price_kopecks", BigInteger, nullable=False),
+    Column("days", Integer, nullable=False),
+    Column("branch_limit", Integer, nullable=False),
+    Column("staff_limit", Integer, nullable=False),
+)
+period = Table(
+    "subscription_period", Base.metadata,
+    Column("company_id", Uuid, ForeignKey("trial.company_id"), primary_key=True),
+    Column("starts_at", DateTime(timezone=True), primary_key=True),
+    Column("ends_at", DateTime(timezone=True), nullable=False),
+    Column("code", String, nullable=False),
+    Column("version", Integer, nullable=False),
+    ForeignKeyConstraint(["code", "version"], ["tariff.code", "tariff.version"]),
+)
+outbox = Table(
+    "subscription_outbox", Base.metadata,
+    Column("company_id", Uuid, ForeignKey("trial.company_id"), primary_key=True),
+    Column("ends_at", DateTime(timezone=True), primary_key=True),
+    Column("days", Integer, primary_key=True),
+    Column("due_at", DateTime(timezone=True), nullable=False),
+    Column("cancelled", Boolean, nullable=False, server_default=text("false")),
+)
+
+
+def warnings(db, company_id, start, end):
+    for days in (7, 1):
+        due = end - timedelta(days=days)
+        if due >= start:
+            db.execute(outbox.insert().values(company_id=company_id, ends_at=end,
+                                              days=days, due_at=due))

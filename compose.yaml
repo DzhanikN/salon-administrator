@@ -6,6 +6,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
       POSTGRES_USER: salon_migrator
       POSTGRES_PASSWORD: ${MIGRATION_PASSWORD:?Set MIGRATION_PASSWORD}
+      PLATFORM_PASSWORD: ${PLATFORM_PASSWORD:?Set PLATFORM_PASSWORD}
       APP_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - ./scripts/init-test-db.sql:/docker-entrypoint-initdb.d/10-role.sql:ro

@@ -17,7 +17,7 @@ from app.modules.clients.api import Code, consume_code
 from app.modules.clients.models import AccountSession, Client, Guest
 from app.modules.companies.api import Tenant
 from app.modules.companies.models import CompanyProfile
-from app.modules.subscriptions.models import trial_status
+from app.modules.subscriptions.service import require_access as require_subscription
 
 
 def command(tenant, subject, operation, key, payload, expires_at):
@@ -98,8 +98,7 @@ def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expire
     now = clock(db)
     if now >= expires_at:
         raise Failure(401, "invalid_session")
-    if not trial_status(db, tenant.company_id, now)[1]:
-        raise Failure(403, "trial_expired")
+    require_subscription(tenant, now)
     if body.starts_at <= now:
         raise Failure(409, "slot_taken")
     visit.company_id, visit.id = tenant.company_id, uuid4()
@@ -307,8 +306,7 @@ def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: 
             start = body.starts_at
             if start == visit.starts_at:
                 raise Failure(409, "unchanged_start")
-            if not trial_status(db, tenant.company_id, now)[1]:
-                raise Failure(403, "trial_expired")
+            require_subscription(tenant, now)
             end = reschedule_slot(tenant, visit, start)
             now = clock(db)
             if now >= expires:
@@ -317,8 +315,7 @@ def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: 
                 return None
             if visit.starts_at - now <= cutoff:
                 raise Failure(409, "change_deadline")
-            if not trial_status(db, tenant.company_id, now)[1]:
-                raise Failure(403, "trial_expired")
+            require_subscription(tenant, now)
             if start <= now:
                 raise Failure(409, "slot_taken")
             expire_due(tenant, staff_id, now)

@@ -2,6 +2,7 @@ import secrets
 from uuid import uuid4
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -37,7 +38,8 @@ def admin():
 @pytest.fixture
 def client(admin):
     mail = Mailbox()
-    app = create_app(Settings(app_env="test", base_domain="example.test"), mail)
+    app = create_app(Settings(app_env="test", base_domain="example.test",
+                              platform_totp_key=Fernet.generate_key().decode()), mail)
     with TestClient(app, client=(uuid4().hex, 1234)) as http:
         yield http
     with admin.begin() as conn:
@@ -47,7 +49,8 @@ def client(admin):
             for company_id in filter(None, ids):
                 conn.execute(text("SELECT set_config('app.company_id', :id, true)"),
                              {"id": str(company_id)})
-                for table in ("appointment_outbox", "appointment_result", "appointment_history",
+                for table in ("platform_audit", "subscription_outbox", "subscription_period",
+                              "appointment_outbox", "appointment_result", "appointment_history",
                               "appointment", "account_session", "client_account",
                               "guest_session", "guest_challenge", "client",
                               "member_branch", "owner_event", "login_session", "member",

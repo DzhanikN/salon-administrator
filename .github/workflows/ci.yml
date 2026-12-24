@@ -37,7 +37,7 @@ jobs:
 
       - name: Generate temporary database credentials
         run: |
-          for var in POSTGRES_PASSWORD MIGRATION_PASSWORD; do
+          for var in POSTGRES_PASSWORD MIGRATION_PASSWORD PLATFORM_PASSWORD; do
             value=$(openssl rand -hex 32)
             echo "::add-mask::$value"
             echo "$var=$value" >> "$GITHUB_ENV"
@@ -56,7 +56,7 @@ jobs:
             sleep 1
           done
           ready
-          APP_PASSWORD="$POSTGRES_PASSWORD" docker exec -i -e APP_PASSWORD salon-ci-db \
+          APP_PASSWORD="$POSTGRES_PASSWORD" docker exec -i -e PLATFORM_PASSWORD -e APP_PASSWORD salon-ci-db \
             psql -X -v ON_ERROR_STOP=1 -U "$MIGRATION_USER" -d "$POSTGRES_DB" < scripts/init-test-db.sql
 
       - name: Apply migrations from scratch and check the schema
