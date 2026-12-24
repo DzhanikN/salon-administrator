@@ -36,34 +36,47 @@ def schedule(staff_id: UUID, user: Principal = Depends(current_user)) -> Schedul
 @business.put("/schedule")
 def replace_schedule(staff_id: UUID, body: ScheduleInput,
                      owner: Principal = Depends(owner_only)) -> Schedule:
-    result, changed = service.replace_shifts(owner.tenant, staff_id, body.shifts)
+    result, changed = service.replace_shifts(owner, staff_id, body.shifts)
     if changed:
         event(owner.tenant, owner.member, f"calendar.schedule.{staff_id}")
     return result
 
 
-@business.post("/exceptions", status_code=201)
-def add_exception(staff_id: UUID, body: ExceptionInput, owner: Principal = Depends(owner_only),
-                  idempotency_key: UUID | None = Header(default=None)) -> ExceptionView:
-    result, changed = service.put_exception(owner.tenant, staff_id, body, key=idempotency_key)
+@business.put("/branches/{branch_id}/schedule", summary="Замена регулярных смен одного филиала")
+def replace_branch_schedule(staff_id: UUID, branch_id: UUID, body: ScheduleInput,
+                            user: Principal = Depends(current_user)) -> Schedule:
+    """Владелец или менеджер назначенного филиала. Все смены должны относиться
+    к филиалу из пути. Пустой список очищает его смены. Повтор без изменений
+    не создаёт событие. При конфликте с другим филиалом или визитом возвращается 409.
+    """
+    result, changed = service.replace_shifts(user, staff_id, body.shifts, branch_id=branch_id)
     if changed:
-        event(owner.tenant, owner.member, f"calendar.exception.created.{result.id}")
+        event(user.tenant, user.member, f"calendar.schedule.{staff_id}.{branch_id}")
+    return result
+
+
+@business.post("/exceptions", status_code=201)
+def add_exception(staff_id: UUID, body: ExceptionInput, user: Principal = Depends(current_user),
+                  idempotency_key: UUID | None = Header(default=None)) -> ExceptionView:
+    result, changed = service.put_exception(user, staff_id, body, key=idempotency_key)
+    if changed:
+        event(user.tenant, user.member, f"calendar.exception.created.{result.id}")
     return result
 
 
 @business.put("/exceptions/{exception_id}")
 def edit_exception(staff_id: UUID, exception_id: UUID, body: ExceptionInput,
-                   owner: Principal = Depends(owner_only)) -> ExceptionView:
-    result, changed = service.put_exception(owner.tenant, staff_id, body, exception_id=exception_id)
+                   user: Principal = Depends(current_user)) -> ExceptionView:
+    result, changed = service.put_exception(user, staff_id, body, exception_id=exception_id)
     if changed:
-        event(owner.tenant, owner.member, f"calendar.exception.updated.{exception_id}")
+        event(user.tenant, user.member, f"calendar.exception.updated.{exception_id}")
     return result
 
 
 @business.delete("/exceptions/{exception_id}", status_code=204)
-def delete_exception(staff_id: UUID, exception_id: UUID, owner: Principal = Depends(owner_only)) -> None:
-    service.remove_exception(owner.tenant, staff_id, exception_id)
-    event(owner.tenant, owner.member, f"calendar.exception.deleted.{exception_id}")
+def delete_exception(staff_id: UUID, exception_id: UUID, user: Principal = Depends(current_user)) -> None:
+    service.remove_exception(user, staff_id, exception_id)
+    event(user.tenant, user.member, f"calendar.exception.deleted.{exception_id}")
 
 
 @public.get("/slots", summary="Свободные интервалы без резервирования", dependencies=[Depends(private)])
