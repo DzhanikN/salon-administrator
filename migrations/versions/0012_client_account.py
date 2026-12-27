@@ -64,6 +64,8 @@ def upgrade():
 
 
 def downgrade():
+    # Владелец без BYPASSRLS должен видеть все компании до DROP. DDL транзакционный.
+    op.execute("ALTER TABLE client_account NO FORCE ROW LEVEL SECURITY")
     op.execute("""
         DO $$ BEGIN
             IF EXISTS (SELECT FROM client_account) THEN
@@ -75,7 +77,9 @@ def downgrade():
     op.execute("ALTER TABLE appointment DROP COLUMN account_id")
     op.drop_table("account_session")
     op.drop_table("client_account")
+    op.execute("ALTER TABLE guest_challenge NO FORCE ROW LEVEL SECURITY")
     op.execute("DELETE FROM guest_challenge WHERE purpose <> 'booking'")
+    op.execute("ALTER TABLE guest_challenge FORCE ROW LEVEL SECURITY")
     op.execute("""
         ALTER TABLE guest_challenge DROP CONSTRAINT guest_challenge_purpose_check,
         ADD CONSTRAINT guest_challenge_purpose_check CHECK (purpose='booking')

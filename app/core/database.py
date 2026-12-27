@@ -35,20 +35,53 @@ def verify_runtime_role(connection, _record, *, role="salon_app") -> None:
     with connection.cursor() as cursor:
         cursor.execute("""
             SELECT current_user = %s
-               AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)
+               AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb
+                        OR rolreplication OR rolinherit)
                AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
+               AND NOT has_database_privilege(r.oid, current_database(), 'CREATE')
+               AND NOT has_schema_privilege(r.oid, 'public', 'CREATE')
                AND NOT EXISTS (
-                   SELECT FROM pg_class WHERE relowner = r.oid
-                   AND relname IN ('bot_connection', 'bot_receipt', 'bot_dialog', 'bot_reply',
-                                   'reminder_policy', 'notification_choice', 'contact_delivery',
-                                   'delivery_limits', 'delivery_bucket',
-                                   'platform_admin', 'platform_session', 'platform_audit',
-                                   'platform_attempt', 'subscription_period', 'subscription_outbox',
-                                   'tariff', 'company', 'company_profile', 'member', 'login_session',
-                                   'registration', 'auth_attempt', 'trial', 'plan_version', 'owner_event',
-                                   'branch', 'staff', 'service', 'staff_branch', 'offering', 'calendar_rule',
-                                   'client_account', 'account_session', 'client', 'guest_session', 'guest_challenge', 'appointment',
-                                   'appointment_result', 'appointment_history', 'appointment_outbox')
+                   SELECT FROM pg_proc p
+                   WHERE p.pronamespace = 'public'::regnamespace
+                     AND (p.proowner = r.oid OR (
+                         p.prosecdef AND has_function_privilege(r.oid,p.oid,'EXECUTE')
+                         AND CASE current_user WHEN 'salon_app'
+                             THEN p.proname = 'take_platform_attempt'
+                             ELSE p.proname <> 'take_platform_attempt' END
+                     ))
+               )
+               AND NOT EXISTS (
+                   SELECT FROM pg_class c
+                   WHERE c.relnamespace = 'public'::regnamespace
+                     AND c.relowner = r.oid
+               )
+               AND NOT EXISTS (
+                   SELECT FROM pg_class c
+                   WHERE c.relnamespace = 'public'::regnamespace
+                     AND c.relkind IN ('r','p','v','m','f')
+                     AND (
+                       has_table_privilege(r.oid,c.oid,'UPDATE,TRUNCATE,TRIGGER,REFERENCES')
+                       OR ((c.relname IN ('auth_attempt','platform_attempt','delivery_bucket')
+                            OR (current_user='salon_platform' AND c.relname='registration'))
+                           AND (has_any_column_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE')
+                                OR has_table_privilege(r.oid,c.oid,'DELETE')))
+                       OR (c.relname='registration' AND
+                           (NOT c.relrowsecurity OR NOT c.relforcerowsecurity))
+                       OR (c.relname IN ('login_session','guest_session','account_session',
+                                        'platform_session') AND EXISTS (
+                           SELECT FROM pg_attribute a
+                           WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                             AND has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE')
+                             AND NOT (
+                                 (current_user='salon_app' AND c.relname='login_session'
+                                  AND a.attname='revoked_at')
+                                 OR (current_user='salon_app' AND c.relname='account_session'
+                                     AND a.attname='revoked')
+                                 OR (current_user='salon_platform' AND c.relname='platform_session'
+                                     AND a.attname='revoked_at')
+                             )
+                       ))
+                     )
                )
             FROM pg_roles r WHERE rolname = current_user
         """, (role,))

@@ -50,6 +50,8 @@ def upgrade():
 
 
 def downgrade():
+    # Владелец проверяет все диалоги под блокировкой до DROP или отката транзакции.
+    op.execute("ALTER TABLE bot_dialog NO FORCE ROW LEVEL SECURITY")
     op.execute("""
         DO $$ BEGIN
             IF EXISTS (SELECT FROM bot_dialog) THEN
@@ -59,5 +61,7 @@ def downgrade():
     """)
     op.drop_table("bot_reply")
     op.drop_table("bot_dialog")
+    op.execute("ALTER TABLE guest_challenge NO FORCE ROW LEVEL SECURITY")
     op.execute("DELETE FROM guest_challenge WHERE purpose LIKE 'link:%'")
+    op.execute("ALTER TABLE guest_challenge FORCE ROW LEVEL SECURITY")
     purposes()

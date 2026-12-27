@@ -200,7 +200,7 @@ def test_owner_role_rechecked(client, catalog, admin):
     assert len(c.get("branches")) == 1
 
 
-def test_catalog_rls_and_foreign_keys(client, catalog):
+def test_catalog_rls_and_foreign_keys(client, catalog, admin):
     a, b = catalog, Catalog(client).populate()
     engine = client.app.state.engine
     context = text("SELECT set_config('app.company_id', :id, true)")
@@ -220,10 +220,14 @@ def test_catalog_rls_and_foreign_keys(client, catalog):
         ("UPDATE offering SET price_override_kopecks=:x", -1, "23514"),
         ("DELETE FROM offering WHERE id=:x", a.offering, "42501"),
     ]:
-        with pytest.raises(DBAPIError) as err, engine.begin() as conn:
-            conn.execute(context, {"id": a.cid})
-            conn.execute(text(query), {"x": value})
-        assert err.value.orig.sqlstate == code
+        # Рабочая роль больше не может изменять ключи. Отдельно проверяем
+        # составные FK от имени владельца, чтобы 42501 не скрыл потерю ограничения.
+        checks = [(engine, "42501"), (admin, code)] if code == "23503" else [(engine, code)]
+        for connection, expected in checks:
+            with pytest.raises(DBAPIError) as err, connection.begin() as conn:
+                conn.execute(context, {"id": a.cid})
+                conn.execute(text(query), {"x": value})
+            assert err.value.orig.sqlstate == expected
 
 
 def test_create_replay_and_trial_expiry(client, admin, catalog):

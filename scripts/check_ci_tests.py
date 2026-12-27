@@ -6,6 +6,12 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
+    "test_reply_backfill",
+    "test_hardening_round_trip",
+    "test_registration_and_session_sql",
+    "test_column_grants",
+    "test_attempt_privileges[True]",
+    "test_attempt_privileges[False]",
     "test_concurrent_budget[sms_platform]",
     "test_atomic_rollback",
     "test_registration_scope",
