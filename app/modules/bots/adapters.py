@@ -2,6 +2,9 @@
 
 import json
 import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from math import ceil
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPSConnection
 from threading import Lock
@@ -11,7 +14,8 @@ from urllib.parse import urlencode
 
 
 class ProviderError(Exception):
-    def __init__(self, retry_after: int | None = None):
+    def __init__(self, retry_after: int | None = None, *, uncertain=False):
+        self.uncertain = uncertain
         self.retry_after = retry_after
 
 
@@ -22,15 +26,19 @@ class Incoming:
     user_id: int | None = None
     text: str = ""
     callback: str | None = None
+    callback_id: str | None = None
 
 
-def incoming(event, chat, user, text="", callback=None):
+def incoming(event, chat, user, text="", callback=None, callback_id=None):
+    if callback_id is not None and (not isinstance(callback_id, str)
+                                    or not 1 <= len(callback_id) <= 256 or "\x00" in callback_id):
+        raise ValueError
     if (type(user) is not int or not 0 < user < 2**63 or type(chat) is not int
             or not -(2**63) <= chat < 2**63 or not isinstance(text, str)
             or (callback is not None and not isinstance(callback, str))):
         raise ValueError
     text.encode("utf-8")
-    return Incoming(event, chat, user, text, callback)
+    return Incoming(event, chat, user, text, callback, callback_id)
 
 
 class Messenger(Protocol):
@@ -41,7 +49,18 @@ class Messenger(Protocol):
     def install(self, token: str, url: str, secret: str) -> None: ...
     def remove(self, token: str, url: str) -> None: ...
     def parse(self, data: dict) -> Incoming | None: ...
-    def reply(self, token: str, chat_id: int, text: str) -> None: ...
+    def reply(self, token: str, chat_id: int, text: str, buttons=()) -> None: ...
+    def answer(self, token: str, callback_id: str) -> None: ...
+
+
+def retry_delay(value, fallback):
+    if re.fullmatch(r"[0-9]{1,9}", str(value)):
+        return int(value)
+    try:
+        until = parsedate_to_datetime(value)
+        return max(1, ceil((until - datetime.now(timezone.utc)).total_seconds()))
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return fallback
 
 
 def request(host, method, path, headers, body):
@@ -52,20 +71,26 @@ def request(host, method, path, headers, body):
         response = conn.getresponse()
         raw = response.read(1_048_577)
         if response.status == 429:
-            delay = response.getheader("Retry-After")
+            delay = retry_delay(response.getheader("Retry-After"), 0)
             try:
-                delay = json.loads(raw)["parameters"]["retry_after"]
+                delay = max(delay, retry_delay(json.loads(raw)["parameters"]["retry_after"], 0))
             except (ValueError, KeyError, TypeError, RecursionError):
                 pass
-            raise ProviderError(int(delay) if re.fullmatch(r"[0-9]{1,9}", str(delay)) else 60)
-        if response.status != 200 or len(raw) > 1_048_576:
+            raise ProviderError(delay or 60)
+        if 500 <= response.status < 600:
+            raise ProviderError(retry_delay(response.getheader("Retry-After"), 5))
+        if response.status == 408 or len(raw) > 1_048_576:
+            raise ProviderError(uncertain=True)
+        if response.status != 200:
             raise ProviderError()
         data = json.loads(raw)
-        if not isinstance(data, dict) or data.get("success") is False:
+        if not isinstance(data, dict):
+            raise ProviderError(uncertain=True)
+        if data.get("success") is False:
             raise ProviderError()
         return data
     except (HTTPException, OSError, ValueError, RecursionError):
-        raise ProviderError() from None
+        raise ProviderError(uncertain=True) from None
     finally:
         conn.close()
 
@@ -78,6 +103,10 @@ def identity(data, key):
     raise ProviderError()
 
 
+class Throttled(ProviderError):
+    """Локальный ограничитель остановил попытку до обращения к провайдеру."""
+
+
 class Transport:
     def __init__(self):
         self.lock = Lock()
@@ -88,7 +117,7 @@ class Transport:
         with self.lock:
             now = monotonic()
             if self.next_request - now > 0.1:
-                raise ProviderError(int(self.next_request - now) + 1)
+                raise Throttled(ceil(self.next_request - now))
             sleep(max(0, self.next_request - now))
             self.next_request = monotonic() + 0.04
         try:
@@ -104,7 +133,7 @@ class Transport:
             raise ValueError("Invalid message length")
         with self.lock:
             if monotonic() < self.next_reply:
-                raise ProviderError(3)
+                raise Throttled(ceil(self.next_reply - monotonic()) or 1)
             self.next_reply = monotonic() + 3.01
 
 
@@ -116,7 +145,7 @@ class Telegram(Transport):
             raise ProviderError()
         data = self.call("api.telegram.org", "POST", f"/bot{token}/{method}", {}, body)
         if data.get("ok") is not True or "result" not in data:
-            raise ProviderError()
+            raise ProviderError(uncertain=data.get("ok") is not False)
         return data["result"]
 
     def identify(self, token):
@@ -153,11 +182,19 @@ class Telegram(Transport):
             return None
         return incoming(str(update), chat["id"], sender["id"],
                         "" if cb is not None else msg.get("text", ""),
-                        cb["data"] if cb is not None else None)
+                        cb["data"] if cb is not None else None, cb["id"] if cb else None)
 
-    def reply(self, token, chat_id, text):
+    def reply(self, token, chat_id, text, buttons=()):
         self.limit_reply(text)
-        if not isinstance(self.api(token, "sendMessage", chat_id=chat_id, text=text), dict):
+        body = dict(chat_id=chat_id, text=text)
+        if buttons:
+            body["reply_markup"] = {"inline_keyboard": [
+                [dict(text=b["text"], callback_data=b["data"])] for b in buttons]}
+        if not isinstance(self.api(token, "sendMessage", **body), dict):
+            raise ProviderError(uncertain=True)
+
+    def answer(self, token, callback_id):
+        if self.api(token, "answerCallbackQuery", callback_query_id=callback_id) is not True:
             raise ProviderError()
 
 
@@ -215,11 +252,20 @@ class Max(Transport):
         if sender.get("is_bot"):
             return None
         if cb is not None:
-            return incoming("callback:" + mid, chat, sender["user_id"], callback=cb["payload"])
+            return incoming("callback:" + mid, chat, sender["user_id"], callback=cb["payload"], callback_id=mid)
         return incoming(mid, chat, sender["user_id"], message["body"].get("text") or "")
 
-    def reply(self, token, chat_id, text):
+    def reply(self, token, chat_id, text, buttons=()):
         self.limit_reply(text)
-        data = self.api(token, "POST", "/messages", {"text": text}, chat_id=chat_id)
+        body = {"text": text}
+        if buttons:
+            rows = [[dict(type="callback", text=b["text"], payload=b["data"])] for b in buttons]
+            body["attachments"] = [dict(type="inline_keyboard", payload=dict(buttons=rows))]
+        data = self.api(token, "POST", "/messages", body, chat_id=chat_id)
         if not isinstance(data.get("message"), dict):
+            raise ProviderError(uncertain=True)
+
+    def answer(self, token, callback_id):
+        body = {"notification": "Нажатие получено"}
+        if self.api(token, "POST", "/answers", body, callback_id=callback_id).get("success") is not True:
             raise ProviderError()

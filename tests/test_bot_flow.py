@@ -34,7 +34,7 @@ class Chat:
             sender = {"id": self.user, "username": "same"}
             data = {"update_id": uuid4().int % 2**31}
             if key:
-                data["callback_query"] = {"message": msg, "from": sender, "data": key}
+                data["callback_query"] = {"id": uuid4().hex, "message": msg, "from": sender, "data": key}
             else:
                 data["message"] = {**msg, "from": sender, "text": value}
             return data

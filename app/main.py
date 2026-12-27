@@ -59,7 +59,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
             if app.state.platform is not None:
                 app.state.platform.dispose()
 
-    app = FastAPI(title="Salon Administrator", version="0.6.0", lifespan=lifespan)
+    app = FastAPI(title="Salon Administrator", version="0.7.0", lifespan=lifespan)
     app.include_router(bots.router)
     app.add_exception_handler(ProviderError, bots.provider_error)
     app.include_router(router)

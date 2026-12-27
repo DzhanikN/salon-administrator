@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.modules.access.security import Failure, clock, throttle
 from app.modules.bookings import service
 from app.modules.bookings.state import Create, Reschedule
+from app.modules.bots.notifications import Selection, preferences, forget
 from app.modules.bots.models import Connection, Dialog, Reply
 from app.modules.calendar.service import available_slots
 from app.modules.catalog.models import Branch, Service, Staff
@@ -28,7 +29,8 @@ STATUS = {"confirmed": "Подтверждена", "pending": "Ожидает п
           "completed": "Завершена", "no_show": "Неявка"}
 
 
-def reset(row):
+def reset(db, row):
+    forget(db, row)
     row.client_id = None
     row.generation = uuid4()
     row.state = {}
@@ -40,7 +42,7 @@ def unlink(tenant, client_id, channel):
     for row in tenant.session.scalars(select(Dialog).where(
         Dialog.company_id == tenant.company_id, Dialog.client_id == client_id,
         Dialog.connection_id.in_(connection)).order_by(Dialog.user_id).with_for_update()):
-        reset(row)
+        reset(tenant.session, row)
 
 
 def advance(tenant, connection_id, event, request, tasks):
@@ -50,12 +52,18 @@ def advance(tenant, connection_id, event, request, tasks):
     row = db.get(Dialog, identity, with_for_update=True)
     state = row.state
     now = clock(db)
+
+    def respond(payload):
+        if event.callback_id:
+            db.add(Reply(**identity, generation=row.generation, chat_id=event.chat_id,
+                         payload={"callback_id": event.callback_id}))
+        db.add(Reply(**identity, generation=row.generation, chat_id=event.chat_id, payload=payload))
+
     if event.callback is not None:
         action = state.get("actions", {}).get(event.callback)
         if (not action or event.chat_id != state["chat"]
                 or now.timestamp() >= state["until"]):
-            db.add(Reply(**identity, generation=row.generation, chat_id=event.chat_id,
-                         payload=dict(text="Кнопка устарела. Откройте /start.", buttons=[])))
+            respond(dict(text="Кнопка устарела. Откройте /start.", buttons=[]))
             return
     else:
         action = ["input", {}]
@@ -77,14 +85,17 @@ def advance(tenant, connection_id, event, request, tasks):
         flow.home(message)
     row.state = dict(screen=flow.screen, data=flow.data, actions=flow.actions,
                      until=(now + timedelta(minutes=30)).timestamp(), chat=event.chat_id)
-    db.add(Reply(**identity, generation=row.generation, chat_id=event.chat_id,
-                 payload=dict(text=flow.title, buttons=flow.buttons)))
+    payload = dict(text=flow.title, buttons=flow.buttons)
+    if flow.result:
+        payload["visit"] = flow.result
+    respond(payload)
 
 
 class Flow:
     def __init__(self, tenant, row, now):
         self.tenant, self.row, self.now = tenant, row, now
         self.db = tenant.session
+        self.result = None
         self.screen = row.state.get("screen", "start")
         self.data = dict(row.state.get("data", {}))
 
@@ -109,6 +120,7 @@ class Flow:
         self.show("menu", (notice + "\nГлавное меню").strip())
         self.button("Записаться", "branch")
         self.button("Мои записи", "visits")
+        self.button("Уведомления", "notifications")
         self.button("Отвязать мессенджер", "unlink")
 
     def link(self, value, request, tasks):
@@ -149,8 +161,20 @@ class Flow:
         if not self.row.client_id:
             return self.link(value, request, tasks)
         if target == "unlink" or (target == "input" and value == "/unlink"):
-            reset(self.row)
+            reset(self.db, self.row)
             return self.home("Привязка отозвана.")
+        if target == "notifications":
+            settings = preferences(self.tenant, self.row.client_id)
+            channel = settings.selected.channel or "отключены"
+            self.show("notifications", f"Уведомления — {channel}", "home")
+            for item in settings.available:
+                label = "Этот чат" if item.binding == self.row.generation else item.channel
+                self.button(f"{label} · {str(item.binding)[:8]}", "select", **item.model_dump(mode="json"))
+            self.button("Отключить", "select", channel=None)
+            return
+        if target == "select":
+            preferences(self.tenant, self.row.client_id, Selection(**values))
+            return self.home("Настройки сохранены.")
         # Только в памяти на время блокировки привязки. Cookie и сессия в БД не создаются.
         self.actor = AccountSession(company_id=self.tenant.company_id, client_id=self.row.client_id,
                                     expires_at=self.now + timedelta(minutes=1))
@@ -271,12 +295,13 @@ class Flow:
         if op == "create":
             body = Create(branch_id=d["branch_id"], staff_id=d["staff_id"],
                           service_id=d["service_id"], starts_at=d["start"])
-            visit = service.create(self.tenant, self.actor, body, uuid4(), quote=tuple(d["quote"]))
+            visit = service.create(self.tenant, self.actor, body, uuid4(), bot_reply=True, quote=tuple(d["quote"]))
         else:
             body = Reschedule(starts_at=d["start"]) if op == "reschedule" else None
-            visit = service.change(self.tenant, self.actor, UUID(d["visit"]), d["version"], uuid4(), op, body)
+            visit = service.change(self.tenant, self.actor, UUID(d["visit"]), d["version"], uuid4(), op, body, bot_reply=True)
         if not visit:
             return self.home("Резерв истёк.")
+        self.result = [str(visit.id), visit.version, visit.status]
         notice = STATUS[visit.status]
         if visit.confirmation_deadline:
             deadline = visit.confirmation_deadline.astimezone(self.zone(visit.branch_id))

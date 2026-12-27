@@ -24,9 +24,11 @@ def deliver_next(engine, company_id, connection_id, user_id, transport):
         row = db.scalar(select(Reply).where(
             Reply.company_id == company_id, Reply.connection_id == connection_id,
             Reply.user_id == user_id, Reply.generation == dialog.generation, ~Reply.sent,
+            Reply.phase == "ready", Reply.appointment_id.is_(None), ~Reply.payload.op("?")("callback_id"),
         ).order_by(Reply.id).limit(1).with_for_update())
         if not row:
             return False
         transport(row.id, connection.channel, connection.bot_id, row.chat_id, row.payload)
         row.sent = True
+        row.phase = "sent"
         return True

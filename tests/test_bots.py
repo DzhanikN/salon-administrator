@@ -24,6 +24,8 @@ class Fake:
         self.tokens = {}
         self.webhooks = {}
         self.sent = []
+        self.answers = []
+        self.buttons = []
         self.failure = None
         self.installs = 0
 
@@ -52,7 +54,11 @@ class Fake:
     def remove(self, token, url):
         assert self.webhooks.pop(self.identify(token))[0] == url
 
-    def reply(self, token, chat_id, text):
+    def answer(self, token, callback_id):
+        self.answers.append((self.identify(token), callback_id))
+
+    def reply(self, token, chat_id, text, buttons=()):
+        self.buttons.append(buttons)
         self.sent.append((self.identify(token), chat_id, text))
 
 
