@@ -19,6 +19,18 @@ class ProviderError(Exception):
 class Incoming:
     event_id: str
     chat_id: int
+    user_id: int | None = None
+    text: str = ""
+    callback: str | None = None
+
+
+def incoming(event, chat, user, text="", callback=None):
+    if (type(user) is not int or not 0 < user < 2**63 or type(chat) is not int
+            or not -(2**63) <= chat < 2**63 or not isinstance(text, str)
+            or (callback is not None and not isinstance(callback, str))):
+        raise ValueError
+    text.encode("utf-8")
+    return Incoming(event, chat, user, text, callback)
 
 
 class Messenger(Protocol):
@@ -118,7 +130,7 @@ class Telegram(Transport):
 
     def install(self, token, url, secret):
         if self.api(token, "setWebhook", url=url, secret_token=secret,
-                    allowed_updates=["message"]) is not True:
+                    allowed_updates=["message", "callback_query"]) is not True:
             raise ProviderError()
 
     def remove(self, token, url):
@@ -129,9 +141,19 @@ class Telegram(Transport):
         update = data["update_id"]
         if type(update) is not int or update < 0:
             raise ValueError
-        if "message" not in data:
+        cb = data.get("callback_query")
+        msg = (cb if cb is not None else data).get("message")
+        if msg is None:
             return None
-        return Incoming(str(update), data["message"]["chat"]["id"])
+        chat = msg["chat"]
+        if chat.get("type") != "private":
+            return Incoming(str(update), chat["id"])
+        sender = (cb if cb is not None else msg)["from"]
+        if sender.get("is_bot") or sender["id"] != chat["id"] or "business_connection_id" in msg:
+            return None
+        return incoming(str(update), chat["id"], sender["id"],
+                        "" if cb is not None else msg.get("text", ""),
+                        cb["data"] if cb is not None else None)
 
     def reply(self, token, chat_id, text):
         self.limit_reply(text)
@@ -161,7 +183,7 @@ class Max(Transport):
         return {item["url"] for item in items}
 
     def install(self, token, url, secret):
-        body = dict(url=url, secret=secret, update_types=["message_created"])
+        body = dict(url=url, secret=secret, update_types=["message_created", "message_callback", "bot_started"])
         if self.api(token, "POST", "/subscriptions", body).get("success") is not True:
             raise ProviderError()
 
@@ -170,13 +192,31 @@ class Max(Transport):
             raise ProviderError()
 
     def parse(self, data):
-        if data["update_type"] != "message_created":
+        kind = data["update_type"]
+        if kind == "bot_started":
+            user = data["user"]["user_id"]
+            if type(data["timestamp"]) is not int or data["user"].get("is_bot"):
+                return None
+            return incoming(f"start:{user}:{data['timestamp']}", data["chat_id"], user, "/start")
+        if kind not in ("message_created", "message_callback"):
             return None
         message = data["message"]
-        mid = message["body"]["mid"]
+        recipient = message["recipient"]
+        cb = data["callback"] if kind == "message_callback" else None
+        if kind == "message_callback" and not isinstance(cb, dict):
+            raise ValueError
+        mid = cb["callback_id"] if cb is not None else message["body"]["mid"]
         if not isinstance(mid, str) or not 1 <= len(mid) <= 256:
             raise ValueError
-        return Incoming(mid, message["recipient"]["chat_id"])
+        chat = recipient["chat_id"]
+        if recipient.get("chat_type") != "dialog":
+            return Incoming(mid, chat)
+        sender = cb["user"] if cb is not None else message["sender"]
+        if sender.get("is_bot"):
+            return None
+        if cb is not None:
+            return incoming("callback:" + mid, chat, sender["user_id"], callback=cb["payload"])
+        return incoming(mid, chat, sender["user_id"], message["body"].get("text") or "")
 
     def reply(self, token, chat_id, text):
         self.limit_reply(text)

@@ -100,6 +100,11 @@ def test_limits_and_errors(monkeypatch):
 
 def test_openapi_bots():
     spec = create_app().openapi()
+    assert spec["info"]["version"] == "0.6.0"
+    revoke = spec["paths"]["/api/v1/client/messengers/{channel}"]["delete"]
+    assert revoke["security"] == [{"ClientCookie": []}]
+    assert {"204", "401", "403", "404", "422", "503"} <= revoke["responses"].keys()
+    assert "callback" in spec["paths"]["/api/v1/bots/webhook/{key}"]["post"]["description"]
     path = "/api/v1/business/bots/{channel}"
     assert spec["paths"][path]["put"]["security"]
     assert spec["paths"][path + "/rotate"]["post"]["security"]
