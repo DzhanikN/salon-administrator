@@ -9,6 +9,7 @@ from sqlalchemy import or_, select
 from app.modules.access.schemas import Body
 from app.modules.access.security import clock
 from app.modules.bookings.models import Appointment, Outbox, Transition
+from app.modules.bots.notifications import enqueue_status
 from app.modules.calendar.windows import UTC
 from app.modules.clients.schemas import ContactFields
 from app.modules.companies.api import Tenant
@@ -96,7 +97,7 @@ class ManagerView(StaffView):
 
 
 def record(tenant: Tenant, visit: Appointment, action: str, now: datetime,
-           actor: UUID | None = None) -> View:
+           actor: UUID | None = None, bot_reply=False) -> View:
     db = tenant.session
     db.flush()
     view = View.model_validate(visit, from_attributes=True)
@@ -105,6 +106,8 @@ def record(tenant: Tenant, visit: Appointment, action: str, now: datetime,
                       snapshot=view.model_dump(mode="json")))
     db.flush()
     db.add(Outbox(**identity, event="appointment." + action))
+    if not bot_reply:
+        enqueue_status(tenant, visit, action)
     return view
 
 
@@ -112,13 +115,13 @@ def overdue(visit: Appointment, now: datetime) -> bool:
     return visit.status == "pending" and visit.confirmation_deadline <= now
 
 
-def expire(tenant: Tenant, visit: Appointment, now: datetime) -> bool:
+def expire(tenant: Tenant, visit: Appointment, now: datetime, bot_reply=False) -> bool:
     """Вызывается под блокировками календаря и визита."""
     if not overdue(visit, now):
         return False
     visit.status = "expired"
     visit.version += 1
-    record(tenant, visit, "expired", now)
+    record(tenant, visit, "expired", now, bot_reply=bot_reply)
     return True
 
 

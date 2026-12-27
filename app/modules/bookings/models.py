@@ -29,6 +29,7 @@ class Appointment(Base):
     company_id: Mapped[UUID] = mapped_column(primary_key=True)
     id: Mapped[UUID] = mapped_column(primary_key=True)
     client_id: Mapped[UUID | None]
+    linked_at: Mapped[datetime | None] = mapped_column(timestamp)
     account_id: Mapped[UUID | None]
     guest_digest: Mapped[str | None]
     source: Mapped[str] = mapped_column(server_default="online")

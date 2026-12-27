@@ -100,7 +100,11 @@ def test_limits_and_errors(monkeypatch):
 
 def test_openapi_bots():
     spec = create_app().openapi()
-    assert spec["info"]["version"] == "0.6.0"
+    assert spec["info"]["version"] == "0.7.0"
+    for path in ("client/notifications", "business/reminders"):
+        for verb in ("get", "put"):
+            route = spec["paths"]["/api/v1/" + path][verb]
+            assert route["security"] and {"200", "401", "403", "409", "422"} <= route["responses"].keys()
     revoke = spec["paths"]["/api/v1/client/messengers/{channel}"]["delete"]
     assert revoke["security"] == [{"ClientCookie": []}]
     assert {"204", "401", "403", "404", "422", "503"} <= revoke["responses"].keys()
@@ -111,3 +115,33 @@ def test_openapi_bots():
     schemas = spec["components"]["schemas"]
     assert schemas["Token"]["properties"]["token"]["writeOnly"]
     assert "token" not in schemas["Info"]["properties"]
+
+
+@pytest.mark.parametrize("kind", [Telegram, Max])
+def test_keyboard_callback(kind, monkeypatch):
+    adapter = kind()
+    calls = []
+    token = str(secrets.randbelow(999999)) + ":" + secrets.token_urlsafe()
+    key = secrets.token_urlsafe(16)
+    callback_id = secrets.token_hex()
+
+    def call(host, method, path, headers, body):
+        assert method == "POST"
+        calls.append((path, body))
+        if kind is Telegram:
+            return dict(ok=True, result={} if len(calls) == 1 else True)
+        return dict(message={}) if len(calls) == 1 else dict(success=True)
+
+    monkeypatch.setattr(adapter, "call", call)
+    adapter.reply(token, 17, "Выберите", [{"text": "Меню", "data": key}])
+    adapter.answer(token, callback_id)
+    (_, msg), (path, ack) = calls
+    if kind is Telegram:
+        assert msg["reply_markup"]["inline_keyboard"] == [[dict(text="Меню", callback_data=key)]]
+        assert path.endswith("/answerCallbackQuery") and ack == {"callback_query_id": callback_id}
+    else:
+        keyboard, = msg["attachments"]
+        assert keyboard["type"] == "inline_keyboard"
+        assert keyboard["payload"]["buttons"] == [[dict(type="callback", text="Меню", payload=key)]]
+        assert path == "/answers?callback_id=" + callback_id
+        assert ack == {"notification": "Нажатие получено"}

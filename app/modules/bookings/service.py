@@ -46,7 +46,7 @@ def save(tenant, result, view):
 
 
 def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUID, *,
-           quote: tuple[int, int] | None = None) -> View:
+           bot_reply: bool = False, quote: tuple[int, int] | None = None) -> View:
     if actor.company_id != tenant.company_id:
         raise Failure(404, "not_found")
     visit = Appointment(
@@ -55,7 +55,7 @@ def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUI
         account_id=actor.client_id if isinstance(actor, AccountSession) else None,
         client_name=body.client_name.strip() if body.client_name else None,
     )
-    return _reserve(tenant, body, key, actor.client_id, actor.expires_at, visit, quote)
+    return _reserve(tenant, body, key, actor.client_id, actor.expires_at, visit, quote, bot_reply)
 
 
 def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
@@ -68,7 +68,7 @@ def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
 
 
 def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expires_at: datetime,
-             visit: Appointment, quote=None) -> View:
+             visit: Appointment, quote=None, bot_reply=False) -> View:
     db = tenant.session
     operation = "create_manual" if visit.source == "manual" else "create"
     if visit.account_id:
@@ -112,12 +112,12 @@ def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expire
     visit.status = "pending" if pending else "confirmed"
     visit.confirmation_deadline = min(body.starts_at, now + timedelta(hours=2)) if pending else None
     db.add(visit)
-    return persist(tenant, result, visit, "created", now, subject)
+    return persist(tenant, result, visit, "created", now, subject, bot_reply)
 
 
-def persist(tenant, result, visit, action, now, subject):
+def persist(tenant, result, visit, action, now, subject, bot_reply=False):
     try:
-        view = record(tenant, visit, action, now, subject)
+        view = record(tenant, visit, action, now, subject, bot_reply)
     except IntegrityError as exc:
         if exc.orig.diag.constraint_name == "appointment_overlap":
             raise Failure(409, "slot_taken") from None
@@ -196,6 +196,7 @@ def link_guest_visit(tenant: Tenant, session: AccountSession, visit_id: UUID,
         return result
     visit = claimable(tenant, session, visit_id, lock=True)
     visit.account_id = session.client_id
+    visit.linked_at = clock(tenant.session)
     return None
 
 
@@ -252,7 +253,7 @@ def reschedule_slot(tenant, visit, start):
 
 
 def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: UUID, version: int,
-           key: UUID, operation: str, body: Reschedule | None = None) -> View | None:
+           key: UUID, operation: str, body: Reschedule | None = None, *, bot_reply=False) -> View | None:
     db = tenant.session
     customer = isinstance(actor, (Guest, AccountSession))
     company_id = actor.company_id if customer else actor.member.company_id
@@ -290,7 +291,7 @@ def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: 
     now = clock(db)
     if now >= expires:
         raise Failure(401, "invalid_session")
-    if expire(tenant, visit, now) or visit.status == "expired":
+    if expire(tenant, visit, now, bot_reply) or visit.status == "expired":
         return None  # Зафиксировать истечение даже при ответе 409.
     if visit.version != version:
         raise Failure(412, "version_mismatch")
@@ -314,7 +315,7 @@ def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: 
             now = clock(db)
             if now >= expires:
                 raise Failure(401, "invalid_session")
-            if expire(tenant, visit, now):
+            if expire(tenant, visit, now, bot_reply):
                 return None
             if visit.starts_at - now <= cutoff:
                 raise Failure(409, "change_deadline")
@@ -338,7 +339,7 @@ def change(tenant: Tenant, actor: Guest | AccountSession | Principal, visit_id: 
     visit.confirmation_deadline = (min(visit.starts_at, now + timedelta(hours=2))
                                    if visit.waiting_since else None)
     visit.version += 1
-    return persist(tenant, result, visit, action, now, subject)
+    return persist(tenant, result, visit, action, now, subject, bot_reply)
 
 
 def release(tenant: Tenant, visit_id: UUID, version: int) -> bool:

@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 from app.modules.access.api import bearer, current_user, owner_only, private
 from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, failure_response
-from app.modules.clients.account import writable
+from app.modules.clients.account import current, writable
+from app.modules.bots.notifications import Intervals, Preferences, Selection, policy, preferences
 from app.modules.clients.models import AccountSession
 from app.modules.bots.flow import unlink
 from app.modules.bots.adapters import ProviderError
@@ -147,3 +148,32 @@ def revoke(channel: Channel, session: AccountSession = Depends(writable),
            tenant: Tenant = Depends(tenant_context, scope="function")) -> None:
     """Отвязать все свои аккаунты канала в компании. Повтор также возвращает 204."""
     unlink(tenant, session.client_id, channel)
+
+
+@router.get("/api/v1/business/reminders")
+def get_intervals(user: Principal = Depends(owner_only)) -> Intervals:
+    """Только владелец. По умолчанию за 24 и 2 часа."""
+    return policy(user)
+
+
+@router.put("/api/v1/business/reminders")
+def set_intervals(body: Intervals, user: Principal = Depends(owner_only)) -> Intervals:
+    """Владелец заменяет интервалы. Пустой список отключает их. Повтор безопасен."""
+    return policy(user, body)
+
+
+@router.get("/api/v1/client/notifications")
+def get_notifications(session: AccountSession = Depends(current),
+                      tenant: Tenant = Depends(tenant_context, scope="function")) -> Preferences:
+    """Выбранный диалог и доступные привязки своего кабинета."""
+    return preferences(tenant, session.client_id)
+
+
+@router.put("/api/v1/client/notifications")
+def set_notifications(body: Selection, session: AccountSession = Depends(writable),
+                      tenant: Tenant = Depends(tenant_context, scope="function")) -> Preferences:
+    """Выбрать одну привязку или отключить (channel=null). Повтор безопасен.
+
+    Требуются Origin и CSRF. При отсутствии или неоднозначности привязки — 409.
+    """
+    return preferences(tenant, session.client_id, body)

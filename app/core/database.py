@@ -39,7 +39,8 @@ def verify_runtime_role(connection, _record, *, role="salon_app") -> None:
                AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
                AND NOT EXISTS (
                    SELECT FROM pg_class WHERE relowner = r.oid
-                   AND relname IN ('bot_connection', 'bot_receipt',
+                   AND relname IN ('bot_connection', 'bot_receipt', 'bot_dialog', 'bot_reply',
+                                   'reminder_policy', 'notification_choice',
                                    'platform_admin', 'platform_session', 'platform_audit',
                                    'platform_attempt', 'subscription_period', 'subscription_outbox',
                                    'tariff', 'company', 'company_profile', 'member', 'login_session',

@@ -62,6 +62,8 @@ jobs:
       - name: Apply migrations from scratch and check the schema
         run: |
           python -m alembic upgrade head
+          python -m alembic downgrade 0015
+          python -m alembic upgrade head
           python -m alembic current
           python -m alembic check
 
