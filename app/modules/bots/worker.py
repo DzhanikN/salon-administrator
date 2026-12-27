@@ -1,6 +1,8 @@
 """Один проход очереди личных ответов и уведомлений активной компании."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from datetime import timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -14,7 +16,7 @@ from app.core.domains import normalize_slug
 from app.modules.access.security import Failure, clock
 from app.modules.bookings.models import Appointment, Outbox
 from app.modules.bookings.worker import resolve
-from app.modules.bots.adapters import Max, ProviderError, Telegram, Throttled
+from app.modules.bots.adapters import Max, ProviderError, Telegram, Throttled, Transport
 from app.modules.bots.models import Choice, Connection, Dialog, Policy, Reply
 from app.modules.bots.notifications import DEFAULT, schedule
 from app.modules.bots.service import Bots
@@ -30,18 +32,21 @@ TITLES = {"created": "Запись подтверждена", "confirmed": "За
           "expired": "Срок резерва истёк"}
 
 
-def claim(engine, slug, cid):
+def claim(engine, slug, cid, connection_id=None):
     with Session(engine) as db, db.begin():
         if resolve(db, slug) != cid:
             return
         bind_company(db, cid)
+        scope = [Reply.company_id == cid]
+        if connection_id is not None:
+            scope.append(Reply.connection_id == connection_id)
         now = clock(db)
         # После начала сетевой попытки сбой может означать потерю квитанции.
         db.execute(update(Reply).where(
-            Reply.company_id == cid, Reply.phase == "sending", Reply.due_at <= now
+            *scope, Reply.phase == "sending", Reply.due_at <= now
         ).values(phase="uncertain", error="lost_receipt", lease=None))
         job = db.scalar(select(Reply).where(
-            Reply.company_id == cid, Reply.phase.in_(("ready", "leased")), Reply.due_at <= now,
+            *scope, Reply.phase.in_(("ready", "leased")), Reply.due_at <= now,
             ~Reply.sent, text("""(bot_reply.payload ? 'callback_id' OR NOT EXISTS (
                 SELECT FROM bot_reply prev
                 WHERE prev.company_id=bot_reply.company_id AND prev.connection_id=bot_reply.connection_id
@@ -123,6 +128,8 @@ def dispatch(db, bots, job):
             return False
     token, _ = bots.vault.get(connection.id, connection.secret_ref)
     adapter = bots.adapters[connection.channel]
+    if isinstance(adapter, Transport):
+        adapter = adapter.connected(connection.id)
     if "callback_id" in payload:
         adapter.answer(token, payload["callback_id"])
     else:
@@ -175,10 +182,28 @@ def run(engine, slug, bots, limit=100):
         if not cid:
             return 0
         schedule(bind_company(db, cid))
+        connections = db.scalars(select(Connection.id).where(Connection.company_id == cid)).all()
     count = 0
-    while count < limit and (ticket := claim(engine, slug, cid)):
-        deliver(engine, bots, slug, cid, ticket)
-        count += 1
+    budget = Lock()
+
+    def drain(connection_id):
+        nonlocal count
+        while True:
+            with budget:
+                if count >= limit:
+                    return
+                ticket = claim(engine, slug, cid, connection_id)
+                if not ticket:
+                    return
+                count += 1
+            deliver(engine, bots, slug, cid, ticket)
+
+    # В компании не больше одного подключения каждого канала.
+    if len(connections) == 1:
+        drain(connections[0])
+    elif connections:
+        with ThreadPoolExecutor(max_workers=len(connections)) as pool:
+            list(pool.map(drain, connections))
     return count
 
 
@@ -190,11 +215,13 @@ def main():
     if settings.app_env != "production" or not settings.bot_vault_dir or not settings.bot_vault_key:
         parser.error("Нужны production и настроенное хранилище ботов")
     vault = Vault(settings.bot_vault_dir, settings.bot_vault_key.get_secret_value())
-    bots = Bots(settings.base_domain, vault, {"telegram": Telegram(), "max": Max()})
+    rates = build_engine(settings)
+    bots = Bots(settings.base_domain, vault, {"telegram": Telegram(rates), "max": Max(rates)})
     engine = build_engine(settings)
     try:
         run(engine, args.slug, bots)
     finally:
+        rates.dispose()
         engine.dispose()
 
 

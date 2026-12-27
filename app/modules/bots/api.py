@@ -110,7 +110,8 @@ def verified(request: Request, key: UUID):
     if request.app.state.production and request.url.scheme != "https":
         raise Failure(404, "not_found")
     with Session(request.app.state.engine) as db:
-        bots.authenticate(db, key, request.headers)
+        row = bots.authenticate(db, key, request.headers)
+        request.state.bot_verified = (row.company_id, row.id, row.channel, row.version, row.secret_ref)
     return bots
 
 
@@ -120,7 +121,7 @@ def persist(request, bots, key, raw, tasks):
     except (ValueError, RecursionError):
         raise Failure(400, "invalid_event") from None
     with Session(request.app.state.engine) as db, db.begin():
-        row = bots.authenticate(db, key, request.headers)
+        row = bots.authenticate(db, key, request.headers, request.state.bot_verified)
         bots.receive(db, row, data, request, tasks)
 
 

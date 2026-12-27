@@ -53,10 +53,11 @@ async def invalid_input(request: Request, exc: Exception) -> JSONResponse:
 
 
 def throttle(request: Request, operation: str, account: str | None = None, *,
-             platform: bool = False) -> None:
+             platform: bool = False, bot_source: str | None = None) -> None:
     """Счётчик фиксируется до основной транзакции, включая ошибочные попытки."""
     source = request.client.host if request.client else "unknown"
-    limits = [(f"{operation}:ip:{source}", 60)]
+    origin = f"bot:{bot_source}" if bot_source else f"ip:{source}"
+    limits = [(f"{operation}:{origin}", 60)]
     if account:
         limits.append((f"{operation}:account:{account}", 5))
     engine = request.app.state.platform if platform else request.app.state.engine

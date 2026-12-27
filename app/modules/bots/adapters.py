@@ -7,10 +7,13 @@ from email.utils import parsedate_to_datetime
 from math import ceil
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPSConnection
-from threading import Lock
-from time import monotonic, sleep
+from copy import copy
+from hashlib import sha256
+
 from typing import Protocol
 from urllib.parse import urlencode
+
+from sqlalchemy import text
 
 
 class ProviderError(Exception):
@@ -104,46 +107,67 @@ def identity(data, key):
 
 
 class Throttled(ProviderError):
-    """Локальный ограничитель остановил попытку до обращения к провайдеру."""
+    """Ограничитель остановил попытку до обращения к провайдеру."""
 
 
 class Transport:
-    def __init__(self):
-        self.lock = Lock()
-        self.next_request = 0.0
-        self.next_reply = 0.0
+    connection_id = None
 
-    def call(self, *args):
-        with self.lock:
-            now = monotonic()
-            if self.next_request - now > 0.1:
-                raise Throttled(ceil(self.next_request - now))
-            sleep(max(0, self.next_request - now))
-            self.next_request = monotonic() + 0.04
+    def __init__(self, engine=None):
+        self.engine = engine
+
+    def connected(self, key):
+        adapter = copy(self)
+        adapter.connection_id = key
+        return adapter
+
+    def reserve(self, keys, pause=0):
+        if self.engine is None:
+            raise ProviderError()
+        # Отказ откатывает все резервы. Сеть не удерживает блокировки счётчиков.
+        with self.engine.begin() as db:
+            for key, capacity in keys:
+                delay = db.scalar(text("SELECT public.bot_slot(:key,:capacity,:pause)"),
+                                  dict(key=sha256(key.encode()).hexdigest(),
+                                       capacity=capacity, pause=pause))
+                if delay:
+                    raise Throttled(delay)
+
+    def limited_call(self, token, chat, *args):
+        identity = self.connection_id or sha256(token.encode()).hexdigest()
+        bot = f"{self.channel}:{identity}"
+        scopes = [(bot, 25)]
+        if chat is not None:
+            scopes.append((f"{bot}:chat:{chat}", 1))
+        if self.channel == "max":
+            scopes.append(("max:api", 30))
+
+        self.reserve(scopes)
         try:
-            return request(*args)
-        except ProviderError as error:
-            if error.retry_after is not None:
-                with self.lock:
-                    self.next_request = monotonic() + max(1, error.retry_after)
+            return self.call(*args)
+        except ProviderError as exc:
+            if exc.retry_after is not None:
+                self.reserve([(bot, 25)], max(1, exc.retry_after))
             raise
 
-    def limit_reply(self, text):
+    def call(self, *args):
+        return request(*args)
+
+    @staticmethod
+    def limit_reply(text):
         if not 1 <= len(text) <= 4000:
             raise ValueError("Invalid message length")
-        with self.lock:
-            if monotonic() < self.next_reply:
-                raise Throttled(ceil(self.next_reply - monotonic()) or 1)
-            self.next_reply = monotonic() + 3.01
 
 
 class Telegram(Transport):
+    channel = "telegram"
     header = "X-Telegram-Bot-Api-Secret-Token"
 
     def api(self, token, method, **body):
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
             raise ProviderError()
-        data = self.call("api.telegram.org", "POST", f"/bot{token}/{method}", {}, body)
+        data = self.limited_call(token, body.get("chat_id"), "api.telegram.org",
+                                 "POST", f"/bot{token}/{method}", {}, body)
         if data.get("ok") is not True or "result" not in data:
             raise ProviderError(uncertain=data.get("ok") is not False)
         return data["result"]
@@ -170,6 +194,8 @@ class Telegram(Transport):
         update = data["update_id"]
         if type(update) is not int or update < 0:
             raise ValueError
+        if "callback_query" in data and ("message" in data or not isinstance(data["callback_query"], dict)):
+            raise ValueError
         cb = data.get("callback_query")
         msg = (cb if cb is not None else data).get("message")
         if msg is None:
@@ -177,6 +203,11 @@ class Telegram(Transport):
         chat = msg["chat"]
         if chat.get("type") != "private":
             return Incoming(str(update), chat["id"])
+        value = cb.get("data") if cb is not None else msg.get("text")
+        if value is None or isinstance(value, str) and not value.strip():
+            return None
+        if cb is not None and not cb.get("id"):
+            raise ValueError
         sender = (cb if cb is not None else msg)["from"]
         if sender.get("is_bot") or sender["id"] != chat["id"] or "business_connection_id" in msg:
             return None
@@ -199,6 +230,7 @@ class Telegram(Transport):
 
 
 class Max(Transport):
+    channel = "max"
     header = "X-Max-Bot-Api-Secret"
 
     def api(self, token, method, path, body=None, **params):
@@ -206,7 +238,8 @@ class Max(Transport):
             raise ProviderError()
         if params:
             path += "?" + urlencode(params)
-        return self.call("platform-api2.max.ru", method, path, {"Authorization": token}, body)
+        return self.limited_call(token, params.get("chat_id"), "platform-api2.max.ru",
+                                 method, path, {"Authorization": token}, body)
 
     def identify(self, token):
         return identity(self.api(token, "GET", "/me"), "user_id")
@@ -237,6 +270,9 @@ class Max(Transport):
             return incoming(f"start:{user}:{data['timestamp']}", data["chat_id"], user, "/start")
         if kind not in ("message_created", "message_callback"):
             return None
+        if kind == "message_callback" and isinstance(data.get("callback"), dict):
+            if data["callback"].get("payload") is None:
+                return None
         message = data["message"]
         recipient = message["recipient"]
         cb = data["callback"] if kind == "message_callback" else None
@@ -248,12 +284,15 @@ class Max(Transport):
         chat = recipient["chat_id"]
         if recipient.get("chat_type") != "dialog":
             return Incoming(mid, chat)
+        value = cb.get("payload") if cb is not None else message["body"].get("text")
+        if value is None or isinstance(value, str) and not value.strip():
+            return None
         sender = cb["user"] if cb is not None else message["sender"]
         if sender.get("is_bot"):
             return None
         if cb is not None:
             return incoming("callback:" + mid, chat, sender["user_id"], callback=cb["payload"], callback_id=mid)
-        return incoming(mid, chat, sender["user_id"], message["body"].get("text") or "")
+        return incoming(mid, chat, sender["user_id"], value)
 
     def reply(self, token, chat_id, text, buttons=()):
         self.limit_reply(text)

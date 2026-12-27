@@ -9,6 +9,14 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
 
+class BotRate(Base):
+    __tablename__ = "bot_rate"
+
+    bucket: Mapped[str] = mapped_column(primary_key=True)
+    starts: Mapped[list[datetime]] = mapped_column(ARRAY(DateTime(timezone=True)))
+    until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Connection(Base):
     __tablename__ = "bot_connection"
     __table_args__ = (
