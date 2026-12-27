@@ -149,7 +149,7 @@ class Flow:
             return self.home()
         if self.row.next_code and self.now < self.row.next_code:
             return self.home("Подождите минуту перед повторным запросом.")
-        throttle(request, "bot-link", f"{self.tenant.company_id}:{contact}")
+        throttle(request, "bot-link", f"{self.tenant.company_id}:{contact}", bot_source=purpose)
         ticket = send_code(request, tasks, self.tenant, contact, purpose)
         self.row.next_code = self.now + timedelta(minutes=1)
         self.data = {"ticket": str(ticket.challenge_id)}

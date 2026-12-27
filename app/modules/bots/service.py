@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.modules.access.api import event
 from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure
-from app.modules.bots.adapters import Messenger
+from app.modules.bots.adapters import Messenger, Transport
 from app.modules.bots.models import Connection, Receipt
 from app.modules.bots.vault import Vault
 from app.modules.companies.api import Tenant, bind_company
@@ -87,6 +87,8 @@ class Bots:
             raise Failure(409, "connection_changed")
         token = replacement or current
         adapter = self.adapters[channel]
+        if isinstance(adapter, Transport):
+            adapter = adapter.connected(row.id)
         if adapter.identify(token) != row.bot_id:
             raise Failure(409, "different_bot")
         url = self.url(row)
@@ -114,7 +116,7 @@ class Bots:
             event(user.tenant, user.member, f"bot_rotated:{channel}")
         return row
 
-    def authenticate(self, db: Session, key: UUID, headers):
+    def authenticate(self, db: Session, key: UUID, headers, verified=None):
         cid = db.scalar(text("SELECT public.resolve_bot(:id)"), {"id": key})
         if not cid:
             raise Failure(404, "not_found")
@@ -124,6 +126,9 @@ class Bots:
         ).with_for_update(read=True))
         if not row:
             raise Failure(404, "not_found")
+        # Доверяем только снимку этого запроса после повторного resolve и FOR SHARE.
+        if verified == (row.company_id, row.id, row.channel, row.version, row.secret_ref):
+            return row
         adapter = self.adapters[row.channel]
         values = headers.getlist(adapter.header)
         if len(values) != 1 or not values[0].isascii():

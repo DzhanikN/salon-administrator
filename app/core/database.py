@@ -61,7 +61,7 @@ def verify_runtime_role(connection, _record, *, role="salon_app") -> None:
                      AND c.relkind IN ('r','p','v','m','f')
                      AND (
                        has_table_privilege(r.oid,c.oid,'UPDATE,TRUNCATE,TRIGGER,REFERENCES')
-                       OR ((c.relname IN ('auth_attempt','platform_attempt','delivery_bucket')
+                       OR ((c.relname IN ('auth_attempt','platform_attempt','delivery_bucket','bot_rate')
                             OR (current_user='salon_platform' AND c.relname='registration'))
                            AND (has_any_column_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE')
                                 OR has_table_privilege(r.oid,c.oid,'DELETE')))

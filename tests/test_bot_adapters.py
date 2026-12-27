@@ -9,6 +9,12 @@ from app.modules.bots import adapters
 from app.modules.bots.adapters import Max, ProviderError, Telegram
 
 
+@pytest.fixture(autouse=True)
+def isolated_http(monkeypatch):
+    # Здесь проверяем HTTP без БД. Общие лимиты проверяет test_bot_throughput.
+    monkeypatch.setattr(adapters.Transport, "reserve", lambda *args: None)
+
+
 @pytest.mark.parametrize("adapter_type", [Max, Telegram])
 def test_wire_contract(adapter_type, monkeypatch, caplog):
     token = str(secrets.randbelow(999999)) + ":" + secrets.token_urlsafe(32)
@@ -78,7 +84,7 @@ def test_limits_and_errors(monkeypatch):
             return self
 
         def getheader(self, name):
-            return None
+            return "12"
 
         def read(self, size):
             return b'{"parameters":{"retry_after":15},"success":false}'

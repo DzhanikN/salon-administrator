@@ -30,10 +30,12 @@ def create_app(settings: Settings | None = None, mail: TestMailbox | None = None
         config = settings or Settings()
         app.state.production = config.app_env == "production"
         app.state.base_domain = config.base_domain
+        rates = None
         app.state.bots = None
         if app.state.production and config.bot_vault_dir and config.bot_vault_key:
             vault = Vault(config.bot_vault_dir, config.bot_vault_key.get_secret_value())
-            app.state.bots = Bots(config.base_domain, vault, {"telegram": Telegram(), "max": Max()})
+            rates = build_engine(config)
+            app.state.bots = Bots(config.base_domain, vault, {"telegram": Telegram(rates), "max": Max(rates)})
         delivery = app.state.delivery = Delivery(config, mail)
         app.state.mail = delivery.mail
         app.state.guest_key = delivery.otp_key
@@ -48,6 +50,8 @@ def create_app(settings: Settings | None = None, mail: TestMailbox | None = None
             yield
         finally:
             engine.dispose()
+            if rates is not None:
+                rates.dispose()
             if app.state.platform is not None:
                 app.state.platform.dispose()
 

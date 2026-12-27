@@ -113,6 +113,10 @@ def test_attempt_privileges(client, admin, platform):
             denied(db, f"UPDATE {table} SET count=0")
             denied(db, f"INSERT INTO {table} VALUES ('fixture',now(),1)")
             denied(db, f"DELETE FROM {table}")
+        denied(db, "SELECT * FROM bot_rate")
+        denied(db, "UPDATE bot_rate SET until=now()")
+        denied(db, "DELETE FROM bot_rate")
+        denied(db, "INSERT INTO bot_rate VALUES ('fixture','{}',now())")
         denied(db, f"SELECT public.take_{other}_attempt(repeat('a',64))")
     key = digest(uuid4().hex)
 
