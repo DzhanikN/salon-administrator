@@ -60,19 +60,11 @@ def throttle(request: Request, operation: str, account: str | None = None, *,
     if account:
         limits.append((f"{operation}:account:{account}", 5))
     engine = request.app.state.platform if platform else request.app.state.engine
-    table = "platform_attempt" if platform else "auth_attempt"
+    take = text("SELECT public.take_platform_attempt(:bucket)" if platform
+                else "SELECT public.take_auth_attempt(:bucket)")
     with engine.begin() as conn:
         for key, maximum in limits:
-            count = conn.scalar(text(f"""
-                INSERT INTO {table}(bucket, until, count)
-                VALUES (:bucket, now() + interval '15 minutes', 1)
-                ON CONFLICT (bucket) DO UPDATE SET
-                    count = CASE WHEN {table}.until <= now() THEN 1
-                                 ELSE {table}.count + 1 END,
-                    until = CASE WHEN {table}.until <= now() THEN excluded.until
-                                 ELSE {table}.until END
-                RETURNING count
-            """), {"bucket": digest(key)})
+            count = conn.scalar(take, {"bucket": digest(key)})
             if count > maximum:
                 break
     if count > maximum:

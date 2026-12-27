@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Request
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -56,6 +56,8 @@ def challenge(request: Request, tasks: BackgroundTasks, body: Address,
     token = secrets.token_urlsafe(32)
     with Session(request.app.state.engine) as db, db.begin():
         authorize(request, db, body.email, registration=True)
+        db.execute(text("SELECT set_config('app.registration_email', :hash, true)"),
+                   {"hash": digest(body.email)})
         expires = clock(db) + timedelta(minutes=30)
         statement = insert(Registration).values(
             email=body.email, digest=digest(token), expires_at=expires
@@ -81,6 +83,9 @@ def register(request: Request, body: Register, idempotency_key: UUID = Header())
     fingerprint = digest(json.dumps(body.model_dump(exclude={"token", "password"}), sort_keys=True))
     password = body.password.get_secret_value()
     with Session(request.app.state.engine) as db, db.begin():
+        db.execute(text("SET LOCAL app.delivery_registration = 'on'"))
+        db.execute(text("SELECT set_config('app.registration_digest', :hash, true)"),
+                   {"hash": token_hash})
         attempt = db.get(Registration, token_hash, with_for_update=True)
         now = clock(db)
         if not attempt:
@@ -116,6 +121,9 @@ def register(request: Request, body: Register, idempotency_key: UUID = Header())
         db.flush()
         trial = start_trial(db, company_id, plan, now)
         db.add(OwnerEvent(company_id=company_id, member_id=member_id, action="registered"))
+        # Завершаем запись данных компании до возврата в область одной заявки.
+        db.flush()
+        db.execute(text("SET LOCAL app.company_id = ''"))
         attempt.used_at = now
         attempt.company_id = company_id
         attempt.key_hash = key_hash

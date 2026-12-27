@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
 from app.modules.access.api import host, private, tenant_db
@@ -143,9 +143,9 @@ def verified_client(tenant: Tenant, contact: str) -> UUID:
 
 
 def authenticate(tenant: Tenant, token: str) -> Guest:
-    guest = tenant.session.scalar(select(Guest).where(
-        Guest.company_id == tenant.company_id, Guest.digest == digest(token), ~Guest.revoked
-    ).with_for_update(read=True))
+    guest = tenant.session.scalar(select(Guest).from_statement(
+        text("SELECT * FROM public.lock_guest(:key) WHERE company_id=:cid")
+    ), {"key": digest(token), "cid": tenant.company_id})
     if not guest or clock(tenant.session) >= guest.expires_at:
         raise Failure(401, "invalid_session")
     return guest

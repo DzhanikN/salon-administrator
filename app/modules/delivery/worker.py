@@ -53,6 +53,8 @@ def current(db, job, message, delivery):
                 and hmac.compare_digest(row.proof, proof(delivery.otp_key, row, message.code.get_secret_value())))
     hashed = digest(message.token.get_secret_value())
     if job.kind == "register":
+        db.execute(text("SELECT set_config('app.registration_digest', :hash, true)"),
+                   {"hash": hashed})
         row = db.get(Registration, hashed, with_for_update={"read": True})
         return (row and row.email == message.recipient and row.used_at is None
                 and row.expires_at > clock(db) and message.host == f"register.{delivery.base}")

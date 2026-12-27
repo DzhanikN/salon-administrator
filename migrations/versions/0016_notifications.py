@@ -54,14 +54,18 @@ def upgrade():
             ADD CONSTRAINT reply_once UNIQUE(company_id,appointment_id,version,hours)
     """)
     # Не рассылать старые тестовые диалоги после обновления.
+    op.execute("ALTER TABLE bot_reply NO FORCE ROW LEVEL SECURITY")
     op.execute("UPDATE bot_reply SET phase=CASE WHEN sent THEN 'sent' ELSE 'cancelled' END")
+    op.execute("ALTER TABLE bot_reply FORCE ROW LEVEL SECURITY")
     op.execute("CREATE INDEX reply_due ON bot_reply(company_id,phase,due_at,id)")
     op.execute("GRANT UPDATE(attempts,phase,lease,due_at,error) ON bot_reply TO salon_app")
 
 
 def downgrade():
     op.drop_column("appointment", "linked_at")
+    op.execute("ALTER TABLE bot_reply NO FORCE ROW LEVEL SECURITY")
     op.execute("DELETE FROM bot_reply WHERE appointment_id IS NOT NULL OR payload ? 'callback_id'")
+    op.execute("ALTER TABLE bot_reply FORCE ROW LEVEL SECURITY")
     op.execute("""
         ALTER TABLE bot_reply DROP COLUMN appointment_id, DROP COLUMN version, DROP COLUMN hours,
             DROP COLUMN consent, DROP COLUMN attempts, DROP COLUMN phase, DROP COLUMN lease,
