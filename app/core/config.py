@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -20,6 +20,17 @@ class Settings(BaseSettings):
     platform_totp_key: SecretStr | None = Field(default=None, min_length=1)
     bot_vault_key: SecretStr | None = None
     bot_vault_dir: str | None = None
+
+    delivery_key: SecretStr | None = None
+    otp_key: SecretStr | None = None
+    smtp_host: str = ""
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_user: str = ""
+    smtp_password: SecretStr | None = None
+    smtp_from: EmailStr | Literal[""] = ""
+    sms_ru_api_id: SecretStr | None = None
+    sms_ru_sender: str = ""
+    delivery_timeout: int = Field(default=5, ge=1, le=30)
 
     postgres_host: str = Field(min_length=1)
     postgres_port: int = Field(ge=1, le=65535)

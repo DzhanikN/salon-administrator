@@ -37,6 +37,10 @@ def admin():
 
 @pytest.fixture
 def client(admin):
+    with admin.begin() as db:
+        db.execute(text("""UPDATE delivery_limits SET sms_platform=10000,sms_company=100,
+            sms_number=20,verification=10,contact=5,source=60,registration_source=60,registration_contact=5"""))
+        db.execute(text("DELETE FROM delivery_bucket"))
     mail = Mailbox()
     app = create_app(Settings(app_env="test", base_domain="example.test",
                               platform_totp_key=Fernet.generate_key().decode()), mail)

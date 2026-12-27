@@ -94,6 +94,10 @@ def test_invitation_and_reset(salon, admin):
         assert http.delete(path, headers=c.auth).status_code == 204
     assert http.post(RESET + "/confirm", headers=c.public, json=pending).status_code == 400
     assert login(http, c.slug, creds).status_code == 401
+    # Три приглашения и два сброса исчерпали общий лимит контакта.
+    assert http.post(INVITE, headers=c.auth, json=data).status_code == 429
+    with admin.begin() as db:
+        db.execute(text("UPDATE delivery_bucket SET until=now() WHERE bucket LIKE 'contact:%'"))
     _, revoked = issue(c, data)
     assert http.delete(path, headers=c.auth).status_code == 204
     assert http.post(ACCEPT, headers=c.public, json=revoked).status_code == 400

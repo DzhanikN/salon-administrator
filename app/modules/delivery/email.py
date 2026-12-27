@@ -1,6 +1,5 @@
 from collections import deque
 from dataclasses import dataclass
-from typing import Protocol
 
 from pydantic import SecretStr
 
@@ -11,10 +10,6 @@ class Email:
     purpose: str
     host: str
     token: SecretStr
-
-
-class EmailDelivery(Protocol):
-    def send(self, message: Email) -> None: ...
 
 
 class TestMailbox:

@@ -3,7 +3,7 @@ import secrets
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Request
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -17,6 +17,8 @@ from app.modules.audit.models import OwnerEvent
 from app.modules.companies.api import CompanyNotFound, Error, bind_company
 from app.modules.companies.registration import SlugTaken, available, create_company
 from app.modules.delivery.email import Email
+from app.modules.delivery.limits import authorize
+from app.modules.delivery.queue import enqueue
 from app.modules.subscriptions.models import Plan, Trial, start_trial
 
 
@@ -33,7 +35,7 @@ def registration_host(request: Request) -> str:
 
 router = APIRouter(
     prefix="/api/v1", tags=["registration"], dependencies=[Depends(registration_host)],
-    responses={code: {"model": Error} for code in (400, 404, 409, 422, 429)},
+    responses={code: {"model": Error} for code in (400, 404, 409, 422, 429, 503)},
 )
 
 
@@ -48,18 +50,21 @@ def check_slug(request: Request, slug: str) -> dict[str, bool]:
 
 
 @router.post("/registration/challenges", status_code=202)
-def challenge(request: Request, body: Address, host: str = Depends(registration_host)) -> dict:
+def challenge(request: Request, tasks: BackgroundTasks, body: Address,
+              host: str = Depends(registration_host)) -> dict:
     throttle(request, "registration", body.email)
     token = secrets.token_urlsafe(32)
     with Session(request.app.state.engine) as db, db.begin():
+        authorize(request, db, body.email, registration=True)
+        expires = clock(db) + timedelta(minutes=30)
         statement = insert(Registration).values(
-            email=body.email, digest=digest(token), expires_at=clock(db) + timedelta(minutes=30)
+            email=body.email, digest=digest(token), expires_at=expires
         )
         db.execute(statement.on_conflict_do_update(
             index_elements=[Registration.email], index_where=Registration.used_at.is_(None),
             set_={"digest": statement.excluded.digest, "expires_at": statement.excluded.expires_at},
         ))
-    request.app.state.mail.send(Email(body.email, "register", host, SecretStr(token)))
+        enqueue(request, tasks, db, None, Email(body.email, "register", host, SecretStr(token)), expires)
     return {"status": "accepted"}
 
 
