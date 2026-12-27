@@ -105,12 +105,9 @@ def login(request: Request, response: Response, body: Code, tenant: Tenant = ten
     result = consume_code(request.app.state.guest_key, tenant, body, "account")
     if isinstance(result, Failure):
         return failure_response(request, result)
-    client_id = verified_client(tenant, result)
+    client_id = open_account(tenant, result)
     db = tenant.session
     now = clock(db)
-    db.execute(insert(Account).values(
-        company_id=tenant.company_id, client_id=client_id, created_at=now,
-    ).on_conflict_do_nothing())
     token = secrets.token_urlsafe(32)
     expires = now + LIFETIME
     db.add(AccountSession(company_id=tenant.company_id, client_id=client_id,
@@ -118,6 +115,16 @@ def login(request: Request, response: Response, body: Code, tenant: Tenant = ten
     response.set_cookie(cookie_name(request), token, max_age=int(LIFETIME.total_seconds()),
                         secure=request.app.state.production, httponly=True, samesite="strict", path="/")
     return SessionInfo(expires_at=expires, csrf_token=csrf(token))
+
+
+def open_account(tenant: Tenant, verified_contact: str):
+    client_id = verified_client(tenant, verified_contact)
+    db = tenant.session
+    now = clock(db)
+    db.execute(insert(Account).values(
+        company_id=tenant.company_id, client_id=client_id, created_at=now,
+    ).on_conflict_do_nothing())
+    return client_id
 
 
 @router.get("/me")

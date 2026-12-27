@@ -45,7 +45,8 @@ def save(tenant, result, view):
     return view
 
 
-def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUID) -> View:
+def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUID, *,
+           quote: tuple[int, int] | None = None) -> View:
     if actor.company_id != tenant.company_id:
         raise Failure(404, "not_found")
     visit = Appointment(
@@ -54,7 +55,7 @@ def create(tenant: Tenant, actor: Guest | AccountSession, body: Create, key: UUI
         account_id=actor.client_id if isinstance(actor, AccountSession) else None,
         client_name=body.client_name.strip() if body.client_name else None,
     )
-    return _reserve(tenant, body, key, actor.client_id, actor.expires_at, visit)
+    return _reserve(tenant, body, key, actor.client_id, actor.expires_at, visit, quote)
 
 
 def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
@@ -67,7 +68,7 @@ def create_manual(user: Principal, body: ManualCreate, key: UUID) -> View:
 
 
 def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expires_at: datetime,
-             visit: Appointment) -> View:
+             visit: Appointment, quote=None) -> View:
     db = tenant.session
     operation = "create_manual" if visit.source == "manual" else "create"
     if visit.account_id:
@@ -86,6 +87,8 @@ def _reserve(tenant: Tenant, body: Reservation, key: UUID, subject: UUID, expire
     ).with_for_update(read=True)).one_or_none()
     if not offer:
         raise Failure(404, "not_found")
+    if quote is not None and quote != (offer.price_kopecks, offer.duration_minutes):
+        raise Failure(409, "quote_changed")
     duration = timedelta(minutes=offer.duration_minutes)
     if duration > MAX_RANGE:
         raise Failure(409, "slot_taken")

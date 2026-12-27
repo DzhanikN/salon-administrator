@@ -13,7 +13,8 @@ from app.modules.access.security import Failure
 from app.modules.bots.adapters import Messenger
 from app.modules.bots.models import Connection, Receipt
 from app.modules.bots.vault import Vault
-from app.modules.companies.api import bind_company
+from app.modules.companies.api import Tenant, bind_company
+from app.modules.bots.flow import advance
 
 HOOK = "/api/v1/bots/webhook"
 
@@ -132,7 +133,7 @@ class Bots:
             raise Failure(403, "invalid_secret")
         return row
 
-    def receive(self, db: Session, row: Connection, data: dict):
+    def receive(self, db: Session, row: Connection, data: dict, request, tasks):
         if not isinstance(data, dict) or {"company_id", "bot_id", "connection_id"} & data.keys():
             raise Failure(400, "invalid_event")
         try:
@@ -142,9 +143,11 @@ class Bots:
             if type(incoming.chat_id) is not int:
                 raise ValueError
             event_id = incoming.event_id.encode()
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise Failure(400, "invalid_event") from None
-        db.execute(insert(Receipt).values(
+        fresh = db.scalar(insert(Receipt).values(
             company_id=row.company_id, connection_id=row.id,
             event_id=hashlib.sha256(event_id).hexdigest(),
-        ).on_conflict_do_nothing())
+        ).on_conflict_do_nothing().returning(Receipt.event_id))
+        if fresh and incoming.user_id is not None:
+            advance(Tenant(row.company_id, db), row.id, incoming, request, tasks)

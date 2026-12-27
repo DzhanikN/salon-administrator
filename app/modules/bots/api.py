@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import BackgroundTasks, APIRouter, Depends, Header, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -12,9 +12,12 @@ from sqlalchemy.orm import Session
 from app.modules.access.api import bearer, current_user, owner_only, private
 from app.modules.access.permissions import Principal
 from app.modules.access.security import Failure, failure_response
+from app.modules.clients.account import writable
+from app.modules.clients.models import AccountSession
+from app.modules.bots.flow import unlink
 from app.modules.bots.adapters import ProviderError
 from app.modules.bots.service import Bots, HOOK
-from app.modules.companies.api import Error, tenant_context
+from app.modules.companies.api import Error, Tenant, tenant_context
 
 Channel = Literal["telegram", "max"]
 router = APIRouter(tags=["bots"], dependencies=[Depends(private)],
@@ -110,26 +113,37 @@ def verified(request: Request, key: UUID):
     return bots
 
 
-def persist(request, bots, key, raw):
+def persist(request, bots, key, raw, tasks):
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise Failure(400, "invalid_event") from None
     with Session(request.app.state.engine) as db, db.begin():
         row = bots.authenticate(db, key, request.headers)
-        bots.receive(db, row, data)
+        bots.receive(db, row, data, request, tasks)
 
 
 @router.post(HOOK + "/{key}", openapi_extra={"requestBody": {
     "required": True, "content": {"application/json": {"schema": {"type": "object"}}}
 }})
-async def webhook(request: Request, key: UUID, bots: Bots = Depends(verified),
+async def webhook(request: Request, tasks: BackgroundTasks, key: UUID, bots: Bots = Depends(verified),
                   x_telegram_bot_api_secret_token: str | None = Header(None),
                   x_max_bot_api_secret: str | None = Header(None)) -> dict[str, bool]:
+    """Личные сообщения и callback Telegram/MAX. Повтор события не создаёт новый ответ.
+
+    После проверки секрета квитанция, диалог, визит и очередь ответов фиксируются вместе.
+    """
     raw = bytearray()
     async for chunk in request.stream():
         if len(raw) + len(chunk) > 1_048_576:
             raise Failure(413, "event_too_large")
         raw.extend(chunk)
-    await run_in_threadpool(persist, request, bots, key, raw)
+    await run_in_threadpool(persist, request, bots, key, raw, tasks)
     return {"ok": True}
+
+
+@router.delete("/api/v1/client/messengers/{channel}", status_code=204)
+def revoke(channel: Channel, session: AccountSession = Depends(writable),
+           tenant: Tenant = Depends(tenant_context, scope="function")) -> None:
+    """Отвязать все свои аккаунты канала в компании. Повтор также возвращает 204."""
+    unlink(tenant, session.client_id, channel)
