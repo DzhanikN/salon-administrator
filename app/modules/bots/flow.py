@@ -72,9 +72,12 @@ def advance(tenant, connection_id, event, request, tasks):
         with db.begin_nested():
             flow.step(*action, event.text, request, tasks)
     except Failure as error:
-        if error.status >= 500:
+        if error.status >= 500 and error.code not in ("delivery_unavailable", "sms_unavailable"):
             raise
         message = {
+            "sms_limit": "Лимит SMS исчерпан. Укажите email.",
+            "sms_unavailable": "SMS недоступны. Укажите email.",
+            "delivery_unavailable": "Доставка писем сейчас недоступна.",
             "too_many_attempts": "Лимит запросов исчерпан. Попробуйте позже.",
             "trial_expired": "Онлайн-запись временно недоступна.",
             "subscription_expired": "Онлайн-запись временно недоступна.",
@@ -146,8 +149,6 @@ class Flow:
             return self.home()
         if self.row.next_code and self.now < self.row.next_code:
             return self.home("Подождите минуту перед повторным запросом.")
-        if request.app.state.production:
-            return self.home("Доставка кода пока недоступна.")
         throttle(request, "bot-link", f"{self.tenant.company_id}:{contact}")
         ticket = send_code(request, tasks, self.tenant, contact, purpose)
         self.row.next_code = self.now + timedelta(minutes=1)

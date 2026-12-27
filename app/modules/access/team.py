@@ -16,10 +16,12 @@ from app.modules.access.security import Failure, clock, digest, hasher, throttle
 from app.modules.catalog.models import Branch
 from app.modules.companies.api import Error, Tenant
 from app.modules.delivery.email import Email
+from app.modules.delivery.limits import authorize
+from app.modules.delivery.queue import enqueue
 
 router = APIRouter(
     prefix="/api/v1", tags=["team"], dependencies=[Depends(private)],
-    responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 422, 429)},
+    responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 422, 429, 503)},
 )
 
 
@@ -124,8 +126,9 @@ def invite(body: Invitation, request: Request, tasks: BackgroundTasks,
         raise
     assign(tenant, member, ids)
     event(tenant, owner.member, f"invited.{member.id}")
-    tasks.add_task(request.app.state.mail.send,
-                   Email(body.email, "invite", host(request), SecretStr(token)))
+    authorize(request, db, body.email)
+    enqueue(request, tasks, db, tenant.company_id,
+            Email(body.email, "invite", host(request), SecretStr(token)), member.invite_until)
     return view(tenant, member)
 
 

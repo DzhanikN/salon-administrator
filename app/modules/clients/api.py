@@ -17,6 +17,8 @@ from app.modules.clients.models import Challenge, Client, Guest
 from app.modules.clients.schemas import ContactFields
 from app.modules.companies.api import Error, Tenant
 from app.modules.delivery.guest import Verification
+from app.modules.delivery.limits import allow_verification, authorize
+from app.modules.delivery.queue import enqueue
 
 router = APIRouter(
     prefix="/api/v1/auth", tags=["guest"], dependencies=[Depends(private)],
@@ -76,8 +78,8 @@ def issue(request: Request, tasks: BackgroundTasks, body: Contact = Depends(issu
 def send_code(request: Request, tasks: BackgroundTasks, tenant: Tenant,
               contact: str, purpose: str) -> Ticket:
     state = request.app.state
-    if not state.guest_channels:
-        raise Failure(503, "delivery_unavailable")
+    source = purpose if purpose.startswith("link:") else None
+    reserved = authorize(request, tenant.session, contact, bot_source=source)
     code = f"{secrets.randbelow(10**6):06d}"
     challenge = Challenge(company_id=tenant.company_id, id=uuid4(), purpose=purpose,
                           contact=contact)
@@ -86,8 +88,8 @@ def send_code(request: Request, tasks: BackgroundTasks, tenant: Tenant,
     tenant.session.execute(insert(Challenge).values(
         company_id=tenant.company_id, contact=contact, purpose=purpose, **values
     ).on_conflict_do_update(index_elements=["company_id", "contact", "purpose"], set_=values))
-    channel = state.guest_channels["email" if "@" in contact else "sms"]
-    tasks.add_task(channel.send, Verification(challenge.id, SecretStr(contact), SecretStr(code)))
+    enqueue(request, tasks, tenant.session, tenant.company_id,
+            Verification(challenge.id, SecretStr(contact), SecretStr(code)), values["expires_at"], reserved)
     return Ticket(challenge_id=challenge.id)
 
 
@@ -119,6 +121,10 @@ def consume_code(key: bytes, tenant: Tenant, body: Code, purpose: str,
         raise Failure(400, "invalid_code")
     if challenge.attempts >= 5:
         raise Failure(429, "too_many_attempts")
+    if not key:
+        raise Failure(503, "delivery_unavailable")
+    if not allow_verification(db, key, challenge.contact):
+        return Failure(429, "too_many_attempts")
     expected = proof(key, challenge, body.code.get_secret_value())
     if not hmac.compare_digest(challenge.proof, expected):
         # Обычный ответ сохраняет счётчик при выходе из транзакции.

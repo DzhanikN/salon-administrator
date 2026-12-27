@@ -17,6 +17,7 @@ from app.modules.access.api import Principal, owner_only, private
 from app.modules.access.schemas import Body, Credentials, SessionResult
 from app.modules.access.security import Failure, clock, digest, dummy_hash, matches, throttle
 from app.modules.companies.api import Error, Tenant
+from app.modules.delivery import limits
 from app.modules.platform.models import admin, audit, session
 from app.modules.subscriptions import service
 from app.modules.subscriptions.models import period, tariff
@@ -201,3 +202,23 @@ def events(ctx: Auth, limit: Limit = 50, offset: Offset = 0,
 @business.get("/subscription")
 def subscription(owner: Principal = Depends(owner_only)) -> service.Usage:
     return service.usage(owner.tenant)
+
+
+@router.get("/delivery-limits")
+def delivery_limits(ctx: Auth) -> limits.Policy:
+    """Общие лимиты платформы. Требуется действующая сессия администратора с TOTP."""
+    return limits.policy(ctx.db)
+
+
+@router.put("/delivery-limits")
+def update_limits(ctx: Auth, key: Key, body: limits.Policy) -> limits.Policy:
+    """Заменить лимиты без сброса расхода. Повтор ключа с другим телом возвращает 409."""
+    fingerprint = digest("delivery:" + body.model_dump_json())
+    previous = ctx.db.execute(select(audit).where(audit.c.actor == ctx.actor, audit.c.key == key)).first()
+    if previous:
+        if previous.fingerprint != fingerprint:
+            raise Failure(409, "idempotency_mismatch")
+        return limits.Policy.model_validate(previous.result)
+    result = limits.policy(ctx.db, body)
+    record(ctx, "delivery_limits", key, fingerprint, result=result)
+    return result

@@ -38,7 +38,9 @@ class Failure(Exception):
 
 
 def failure_response(request: Request, exc: Failure) -> JSONResponse:
-    error = Error(code=exc.code, message="Запрос отклонён", request_id=uuid4())
+    message = ("SMS недоступны. Попробуйте email." if exc.code in ("sms_limit", "sms_unavailable")
+               else "Запрос отклонён")
+    error = Error(code=exc.code, message=message, request_id=uuid4())
     headers = {"Cache-Control": "no-store"}
     if exc.status == 503:
         headers["Retry-After"] = "1"
@@ -74,4 +76,6 @@ def throttle(request: Request, operation: str, account: str | None = None, *,
             if count > maximum:
                 break
     if count > maximum:
+        if operation in ("account-send", "guest-send", "bot-link") and account and ":+" in account:
+            raise Failure(429, "sms_limit")
         raise Failure(429, "too_many_attempts")

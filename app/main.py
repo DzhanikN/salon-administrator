@@ -1,4 +1,3 @@
-import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -14,7 +13,7 @@ from app.modules.bots.service import Bots
 from app.modules.bots.vault import Vault
 from app.modules.bookings import account as account_visits, api as bookings
 from app.modules.clients import account, api as clients
-from app.modules.delivery.guest import TestChannel
+from app.modules.delivery.queue import Delivery
 from app.modules.platform import api as platform
 from app.health import router
 from app.modules.companies import api as companies
@@ -22,10 +21,10 @@ from app.modules.catalog import api as catalog
 from app.modules.calendar import api as calendar
 from app.modules.access import api as access, registration, team
 from app.modules.access.security import Failure, failure_response, invalid_input
-from app.modules.delivery.email import EmailDelivery, TestMailbox
+from app.modules.delivery.email import TestMailbox
 
 
-def create_app(settings: Settings | None = None, mail: EmailDelivery | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, mail: TestMailbox | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config = settings or Settings()
@@ -35,17 +34,10 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
         if app.state.production and config.bot_vault_dir and config.bot_vault_key:
             vault = Vault(config.bot_vault_dir, config.bot_vault_key.get_secret_value())
             app.state.bots = Bots(config.base_domain, vault, {"telegram": Telegram(), "max": Max()})
-        if config.app_env not in {"development", "test"}:
-            if mail is None or isinstance(mail, TestMailbox):
-                raise RuntimeError(
-                    "Production requires a real email delivery adapter. TestMailbox is disabled."
-                )
-        app.state.mail = mail if mail is not None else TestMailbox()
-        app.state.guest_key = secrets.token_bytes(32)
-        app.state.guest_channels = (
-            {name: TestChannel() for name in ("sms", "email")}
-            if config.app_env in {"development", "test"} else {}
-        )
+        delivery = app.state.delivery = Delivery(config, mail)
+        app.state.mail = delivery.mail
+        app.state.guest_key = delivery.otp_key
+        app.state.guest_channels = delivery.channels
         app.state.platform = None
         if config.platform_password and config.platform_totp_key:
             app.state.cipher = Fernet(config.platform_totp_key.get_secret_value().encode())
@@ -59,7 +51,7 @@ def create_app(settings: Settings | None = None, mail: EmailDelivery | None = No
             if app.state.platform is not None:
                 app.state.platform.dispose()
 
-    app = FastAPI(title="Salon Administrator", version="0.7.0", lifespan=lifespan)
+    app = FastAPI(title="Salon Administrator", version="0.8.0", lifespan=lifespan)
     app.include_router(bots.router)
     app.add_exception_handler(ProviderError, bots.provider_error)
     app.include_router(router)

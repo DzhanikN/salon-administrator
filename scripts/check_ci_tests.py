@@ -6,6 +6,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 REQUIRED = {
+    "test_concurrent_budget[sms_platform]",
+    "test_atomic_rollback",
+    "test_registration_scope",
     "test_isolated_bots[telegram]",
     "test_isolated_bots[max]",
     "test_race_and_provider_errors",

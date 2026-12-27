@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.main import create_app
-from app.modules.delivery.email import EmailDelivery, TestMailbox as Mailbox
+from app.modules.delivery.email import TestMailbox as Mailbox
 
 
 def config():
@@ -26,25 +26,20 @@ def test_explicit_local_mode_enables_mailbox(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", [None, "production"])
-@pytest.mark.parametrize("injected", [False, True])
-def test_production_rejects_missing_or_test_delivery(monkeypatch, mode, injected):
+def test_production_no_implicit_mailbox(monkeypatch, mode):
     if mode is None:
         monkeypatch.delenv("APP_ENV", raising=False)
     else:
         monkeypatch.setenv("APP_ENV", mode)
     settings = config()
     assert settings.app_env == "production"
-    with pytest.raises(RuntimeError, match="requires a real email delivery adapter"):
-        with TestClient(create_app(settings, Mailbox() if injected else None)):
-            pytest.fail("Application accepted unsafe email configuration")
-
-
-def test_production_uses_supplied_delivery(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "production")
-    delivery = Mock(spec=EmailDelivery)
-    with TestClient(create_app(config(), delivery)) as client:
-        assert client.app.state.mail is delivery
-        delivery.send.assert_not_called()
+    with TestClient(create_app(settings)) as client:
+        assert client.app.state.mail is None
+        assert not client.app.state.delivery.providers
+    for injected in (Mailbox(), Mock()):
+        with pytest.raises(RuntimeError, match="forbids injected"):
+            with TestClient(create_app(settings, injected)):
+                pytest.fail("Application accepted unsafe email configuration")
 
 
 def test_unknown_mode_is_invalid(monkeypatch):

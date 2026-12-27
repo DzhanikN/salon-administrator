@@ -20,6 +20,8 @@ from app.modules.calendar.service import recheck_zones
 from app.modules.companies.api import CompanyNotFound, Error, Tenant, tenant_context
 from app.modules.companies.registration import settings
 from app.modules.delivery.email import Email
+from app.modules.delivery.limits import authorize
+from app.modules.delivery.queue import enqueue
 from app.modules.subscriptions.models import trial_status
 
 
@@ -29,7 +31,7 @@ def private(response: Response) -> None:
 
 router = APIRouter(
     prefix="/api/v1", tags=["access"], dependencies=[Depends(private)],
-    responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 422, 429)},
+    responses={code: {"model": Error} for code in (400, 401, 403, 404, 409, 422, 429, 503)},
 )
 tenant_db = Depends(tenant_context, scope="function")
 bearer = HTTPBearer(auto_error=False)
@@ -131,13 +133,14 @@ def request_reset(
     request: Request, tasks: BackgroundTasks,
     body: Address = Depends(reset_input), tenant: Tenant = tenant_db,
 ) -> dict:
+    authorize(request, tenant.session, body.email)
     member = find_member(tenant, body.email)
     if member:
         token = secrets.token_urlsafe(32)
         member.reset_digest = digest(token)
         member.reset_until = clock(tenant.session) + timedelta(minutes=15)
-        tasks.add_task(request.app.state.mail.send,
-                       Email(body.email, "reset", host(request), SecretStr(token)))
+        enqueue(request, tasks, tenant.session, tenant.company_id,
+                Email(body.email, "reset", host(request), SecretStr(token)), member.reset_until)
     return {"status": "accepted"}
 
 
