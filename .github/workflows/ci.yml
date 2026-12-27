@@ -35,6 +35,9 @@ jobs:
           python -m pip install -r requirements-dev.txt
           python -m pip check
 
+      - name: Check committed OpenAPI against FastAPI
+        run: python -m scripts.openapi
+
       - name: Generate temporary database credentials
         run: |
           for var in POSTGRES_PASSWORD MIGRATION_PASSWORD PLATFORM_PASSWORD; do
@@ -74,6 +77,15 @@ jobs:
           python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml" "$RUNNER_TEMP/pytest.log"
           summary=$(tail -n 1 "$RUNNER_TEMP/pytest.log" | tr -d '=')
           echo "::notice title=pytest::$summary"
+
+      - name: Run frontend handoff on a separate demo database
+        env:
+          POSTGRES_DB: salon_demo_test
+        run: |
+          docker exec salon-ci-db createdb -U "$MIGRATION_USER" "$POSTGRES_DB"
+          python -m alembic upgrade head
+          unset MIGRATION_PASSWORD PLATFORM_PASSWORD
+          python -m scripts.frontend_demo
 
       - name: Remove temporary PostgreSQL
         if: always()
