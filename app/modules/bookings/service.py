@@ -24,7 +24,6 @@ def command(tenant, subject, operation, key, payload, expires_at):
     db = tenant.session
     identity = dict(company_id=tenant.company_id, subject=subject, operation=operation, key=key)
     # Коллизия хеша только сериализует независимые команды. Результат ищем по полному ключу.
-    db.execute(text("SET LOCAL lock_timeout = '5s'"))
     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
                {"scope": ":".join(map(str, identity.values()))})
     if clock(db) >= expires_at:

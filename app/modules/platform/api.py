@@ -111,9 +111,17 @@ def authenticated(request: Request, credentials=Depends(bearer)):
         raise Failure(401, "invalid_session")
     key = digest(credentials.credentials)
     with Session(request.app.state.platform) as db, db.begin():
-        row = db.execute(select(session).join(admin).where(
-            session.c.digest == key, session.c.revoked_at.is_(None), admin.c.active,
-        ).with_for_update()).first()
+        # Команды сериализуются по администратору, затем по сессии.
+        shared = request.method == "GET"
+        actor = db.scalar(select(admin.c.id).where(
+            admin.c.active, admin.c.id == select(session.c.actor).where(
+                session.c.digest == key).scalar_subquery(),
+        ).with_for_update(read=shared))
+        if not actor:
+            raise Failure(401, "invalid_session")
+        row = db.execute(select(session).where(
+            session.c.digest == key, session.c.actor == actor, session.c.revoked_at.is_(None),
+        ).with_for_update(read=shared)).first()
         if not row or row.expires_at <= clock(db):
             raise Failure(401, "invalid_session")
         yield Context(db, row.actor, key)

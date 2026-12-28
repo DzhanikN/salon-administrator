@@ -90,6 +90,7 @@ def login(body: Credentials = Depends(login_input), tenant: Tenant = tenant_db) 
 
 
 def current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     tenant: Tenant = tenant_db,
 ) -> Principal:
@@ -97,16 +98,17 @@ def current_user(
         raise Failure(401, "invalid_session")
     db = tenant.session
     key = digest(credentials.credentials)
+    shared = request.method == "GET"
     # Блокируем сначала членство, затем сессию, как при смене пароля.
     member = db.scalar(select(Member).where(
         Member.company_id == tenant.company_id, Member.active, Member.role.in_(ACTIONS),
         Member.id == select(LoginSession.member_id).where(
             LoginSession.company_id == tenant.company_id, LoginSession.digest == key,
         ).scalar_subquery(),
-    ).with_for_update())
+    ).with_for_update(read=shared))
     if not member:
         raise Failure(401, "invalid_session")
-    session = db.get(LoginSession, (tenant.company_id, key), with_for_update=True)
+    session = db.get(LoginSession, (tenant.company_id, key), with_for_update={"read": shared})
     if not session or session.revoked_at or session.expires_at <= clock(db):
         raise Failure(401, "invalid_session")
     return Principal(tenant, member, session, scope(tenant, member))

@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Lock
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -107,11 +108,8 @@ def visit_message(db, job, dialog):
     return {"text": f"{title} · {branch.name}\n{visit.starts_at.astimezone(zone):%d.%m.%Y %H:%M %z}"}
 
 
-def dispatch(db, bots, job):
+def prepare(db, bots, job, connection):
     cid = job.company_id
-    connection = db.get(Connection, job.connection_id, with_for_update={"read": True})
-    if not connection or connection.company_id != cid:
-        return False
     dialog = db.get(Dialog, (cid, job.connection_id, job.user_id), with_for_update={"read": True})
     if not dialog or dialog.generation != job.generation or dialog.state.get("chat") != job.chat_id:
         return False
@@ -131,48 +129,90 @@ def dispatch(db, bots, job):
     if isinstance(adapter, Transport):
         adapter = adapter.connected(connection.id)
     if "callback_id" in payload:
-        adapter.answer(token, payload["callback_id"])
+        return partial(adapter.answer, token, payload["callback_id"])
+    return partial(adapter.reply, token, job.chat_id, payload["text"], payload.get("buttons", []))
+
+
+def job_query(cid, ticket, phase):
+    key, lease = ticket
+    return select(Reply).where(
+        Reply.company_id == cid, Reply.id == key, Reply.lease == lease, Reply.phase == phase)
+
+
+def record_error(db, job, exc):
+    job.lease = None
+    if isinstance(exc, Throttled):
+        job.attempts -= 1
+        job.phase = "ready"
+        job.due_at = clock(db) + timedelta(seconds=max(1, exc.retry_after))
+        return
+    delay = 5 if isinstance(exc, Failure) else getattr(exc, "retry_after", None)
+    if isinstance(exc, OSError) or getattr(exc, "uncertain", False):
+        job.phase, job.error = "uncertain", "unknown_result"
+    elif delay is not None and job.attempts < LIMIT:
+        job.phase, job.error = "ready", "temporary"
+        job.due_at = clock(db) + timedelta(seconds=max(delay, 2 ** job.attempts))
     else:
-        adapter.reply(token, job.chat_id, payload["text"], payload.get("buttons", []))
-    return True
+        job.phase = "failed"
+        job.error = "exhausted" if delay is not None else "rejected"
 
 
 def deliver(engine, bots, slug, cid, ticket):
-    key, lease = ticket
-    # Маркер попытки должен пережить откат транзакции с сетевым вызовом.
-    for phase in ("leased", "sending"):
-        with Session(engine) as db, db.begin():
-            if resolve(db, slug) != cid:
-                return
-            bind_company(db, cid)
-            job = db.scalar(select(Reply).where(
-                Reply.company_id == cid, Reply.id == key, Reply.lease == lease,
-                Reply.phase == phase).with_for_update())
-            if not job or job.due_at <= clock(db):
-                return
-            if phase == "leased":
-                job.phase, job.due_at = "sending", clock(db) + LEASE
-                job.attempts += 1
-                continue
-            job.lease = job.error = None
-            try:
-                job.sent = dispatch(db, bots, job)
-                job.phase = "sent" if job.sent else "cancelled"
-            except Throttled as exc:
-                job.attempts -= 1
-                job.phase = "ready"
-                job.due_at = clock(db) + timedelta(seconds=max(1, exc.retry_after))
-            except (ProviderError, Failure, OSError, ValueError) as exc:
-                unknown = isinstance(exc, OSError) or getattr(exc, "uncertain", False)
-                delay = 5 if isinstance(exc, Failure) else getattr(exc, "retry_after", None)
-                if unknown:
-                    job.phase, job.error = "uncertain", "unknown_result"
-                elif delay is not None and job.attempts < LIMIT:
-                    job.phase, job.error = "ready", "temporary"
-                    job.due_at = clock(db) + timedelta(seconds=max(delay, 2 ** job.attempts))
-                else:
-                    job.phase = "failed"
-                    job.error = "exhausted" if delay is not None else "rejected"
+    # Только победитель перехода leased -> sending вправе вызвать транспорт.
+    with Session(engine) as db, db.begin():
+        if resolve(db, slug) != cid:
+            return
+        bind_company(db, cid)
+        query = job_query(cid, ticket, "leased")
+        # Отключение блокирует подключение до каскадного удаления очереди.
+        connection = db.scalar(select(Connection).where(
+            Connection.company_id == cid,
+            Connection.id == query.with_only_columns(Reply.connection_id).scalar_subquery(),
+        ).with_for_update(read=True))
+        if not connection:
+            return
+        job = db.scalar(query.where(Reply.connection_id == connection.id).with_for_update())
+        if not job or job.due_at <= clock(db):
+            return
+        job.attempts += 1
+        job.error = None
+        try:
+            send = prepare(db, bots, job, connection)
+        except (Failure, OSError, ValueError) as exc:
+            record_error(db, job, exc)
+            return
+        if not send:
+            job.phase, job.lease = "cancelled", None
+            return
+        now = clock(db)
+        if job.due_at <= now:
+            job.attempts -= 1
+            return
+        job.phase, job.due_at = "sending", now + LEASE
+        attempt, version = job.attempts, job.version
+
+    error = None
+    try:
+        send()
+    except ProviderError as exc:
+        error = exc
+    except Exception:
+        # Не журналируем детали транспорта и не предполагаем, что вызов не состоялся.
+        error = ProviderError(uncertain=True)
+
+    with Session(engine) as db, db.begin():
+        if resolve(db, slug) != cid:
+            return
+        bind_company(db, cid)
+        job = db.scalar(job_query(cid, ticket, "sending").with_for_update())
+        if not job or (job.attempts, job.version) != (attempt, version):
+            return
+        if job.due_at <= clock(db):
+            job.phase, job.lease, job.error = "uncertain", None, "lost_receipt"
+        elif error is not None:
+            record_error(db, job, error)
+        else:
+            job.phase, job.lease, job.sent = "sent", None, True
 
 
 def run(engine, slug, bots, limit=100):
@@ -215,7 +255,7 @@ def main():
     if settings.app_env != "production" or not settings.bot_vault_dir or not settings.bot_vault_key:
         parser.error("Нужны production и настроенное хранилище ботов")
     vault = Vault(settings.bot_vault_dir, settings.bot_vault_key.get_secret_value())
-    rates = build_engine(settings)
+    rates = build_engine(settings, counter=True)
     bots = Bots(settings.base_domain, vault, {"telegram": Telegram(rates), "max": Max(rates)})
     engine = build_engine(settings)
     try:

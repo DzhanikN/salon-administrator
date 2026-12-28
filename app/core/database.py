@@ -11,17 +11,25 @@ class Base(DeclarativeBase):
     pass
 
 
-def build_engine(settings: Settings, *, migration: bool = False, platform: bool = False) -> Engine:
+def build_engine(settings: Settings, *, migration: bool = False, platform: bool = False,
+                 counter: bool = False) -> Engine:
     url = settings.database_url
     if platform:
         if migration or not settings.platform_password:
             raise InvalidRequestError("Missing platform credentials")
         url = url.set(username="salon_platform", password=settings.platform_password.get_secret_value())
+    args = {"connect_timeout": settings.db_connect_timeout}
+    if not migration:
+        args["options"] = (f"-c statement_timeout={settings.db_statement_ms} "
+                           f"-c lock_timeout={settings.db_lock_ms} "
+                           f"-c idle_in_transaction_session_timeout={settings.db_idle_ms}")
     engine = create_engine(
         url,
         pool_pre_ping=True,
-        pool_timeout=3,
-        connect_args={"connect_timeout": 3},
+        pool_size=settings.db_counter_size if counter else settings.db_pool_size,
+        max_overflow=0 if counter else settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout,
+        connect_args=args,
         hide_parameters=True,
     )
     if not migration:
