@@ -13,6 +13,8 @@ class BotRate(Base):
     __tablename__ = "bot_rate"
 
     bucket: Mapped[str] = mapped_column(primary_key=True)
+    ticket: Mapped[UUID | None]
+    resume_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     starts: Mapped[list[datetime]] = mapped_column(ARRAY(DateTime(timezone=True)))
     until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 

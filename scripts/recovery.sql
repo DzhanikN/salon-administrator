@@ -1,4 +1,4 @@
--- Только изолированная восстановленная БД 0020, до открытия доступа.
+-- Только изолированная восстановленная БД 0020–0021, до открытия доступа.
 BEGIN;
 ALTER POLICY lookup ON public.bot_connection TO CURRENT_USER;
 ALTER POLICY purge_expired ON public.contact_delivery TO CURRENT_USER;

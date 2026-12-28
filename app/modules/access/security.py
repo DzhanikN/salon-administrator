@@ -61,20 +61,22 @@ _REASONS = {
 
 def field_errors(request: Request, exc: RequestValidationError) -> list[FieldError]:
     # Пути строим только из схемы маршрута. Ключи словарей, индексы и лишние поля не отражаем.
-    route = request.scope["route"].dependant
+    route = getattr(request.scope.get("route"), "dependant", None)
+    if route is None:
+        return []
     known = {(source, field.alias) for source in ("query", "path")
              for field in getattr(route, source + "_params")}
     for body in route.body_params:
         for name, field in getattr(body.field_info.annotation, "model_fields", {}).items():
             known.add(("body", field.alias or name))
     paths = {key: ".".join(key) for key in known}
-    details = []
+    details = {}
     for error in exc.errors():
-        loc = tuple(error.get("loc", ()))
+        loc = tuple(error.get("loc", ())[:2])
         if error["type"] == "extra_forbidden" or loc not in paths:
             continue
-        details.append(FieldError(field=paths[loc], reason=_REASONS.get(error["type"], "invalid")))
-    return details
+        details.setdefault(loc, FieldError(field=paths[loc], reason=_REASONS.get(error["type"], "invalid")))
+    return list(details.values())
 
 
 async def invalid_input(request: Request, exc: RequestValidationError) -> JSONResponse:

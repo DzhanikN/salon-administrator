@@ -175,7 +175,9 @@ def test_cleanup(client, admin):
 
 
 def test_paging_and_registration(client, admin, monkeypatch):
-    seen = []
+    seen, cleaned = [], []
+    monkeypatch.setattr(maintenance, "clean", lambda engine: cleaned.append("service"))
+    monkeypatch.setattr(maintenance.contacts, "clean_delivery", lambda engine: cleaned.append("delivery"))
     prefix = uuid4().hex
     monkeypatch.setattr(maintenance.bookings, "run", lambda engine, slug, limit: seen.append(slug))
     client.app.state.delivery.inline = False
@@ -189,6 +191,7 @@ def test_paging_and_registration(client, admin, monkeypatch):
         """), dict(prefix=prefix))
     try:
         assert cycle(client) == 0
+        assert cleaned == ["service", "delivery"]
         assert sorted(seen) == sorted(prefix+str(n) for n in range(1, 36))
         assert [mail.recipient for mail in client.app.state.mail.messages] == [email]
     finally:

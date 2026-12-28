@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     smtp_from: EmailStr | Literal[""] = ""
     sms_ru_api_id: SecretStr | None = None
     sms_ru_sender: str = ""
+    cleanup_interval: int = Field(default=60, ge=1)
     delivery_timeout: int = Field(default=5, ge=1, le=30)
 
     db_pool_size: int = Field(default=5, ge=1, le=100)
