@@ -70,9 +70,19 @@ jobs:
           python -m alembic current
           python -m alembic check
 
+      - name: Match backup and restore utilities to PostgreSQL 16
+        run: |
+          if [[ ! -x /usr/lib/postgresql/16/bin/pg_restore ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client-16
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
       - name: Run full pytest suite and reject skipped tests
         shell: bash
         run: |
+          pg_dump --version | grep -F 'PostgreSQL) 16.'
+          pg_restore --version | grep -F 'PostgreSQL) 16.'
           python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" | tee "$RUNNER_TEMP/pytest.log"
           python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml" "$RUNNER_TEMP/pytest.log"
           summary=$(tail -n 1 "$RUNNER_TEMP/pytest.log" | tr -d '=')
