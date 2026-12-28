@@ -64,13 +64,30 @@ def status(tenant: Tenant, now: datetime) -> Status:
                      .join(tariff).where(period.c.company_id == cid, period.c.starts_at <= now)
                      .order_by(period.c.starts_at.desc()).limit(1)).mappings().first()
     last = db.scalar(select(func.max(period.c.ends_at)).where(period.c.company_id == cid))
+    return _status(row, last, None if row else db.get(Trial, cid), now)
+
+
+def page_statuses(db, ids: list[UUID], now: datetime) -> dict[UUID, Status]:
+    """Только для страницы компаний платформы. Будущие продления влияют на access_until."""
+    trials = db.scalars(select(Trial).where(Trial.company_id.in_(ids))).all()
+    cid = period.c.company_id
+    current = (select(period, tariff.c.branch_limit, tariff.c.staff_limit)
+               .join(tariff).where(cid.in_(ids), period.c.starts_at <= now)
+               .distinct(cid).order_by(cid, period.c.starts_at.desc()))
+    rows = {r.company_id: r for r in db.execute(current).mappings()}
+    ends = dict(db.execute(select(cid, func.max(period.c.ends_at))
+                           .where(cid.in_(ids)).group_by(cid)).all())
+    return {t.company_id: _status(rows.get(t.company_id), ends.get(t.company_id), t, now)
+            for t in trials}
+
+
+def _status(row, last, trial: Trial | None, now: datetime) -> Status:
     if row:
         return Status(**row, status="active" if now < row.ends_at else "expired",
                       access_until=last)
-    trial = db.get(Trial, cid)
     if not trial:
         raise Failure(404, "subscription_not_found")
-    return Status(company_id=cid, starts_at=trial.starts_at, ends_at=trial.ends_at,
+    return Status(company_id=trial.company_id, starts_at=trial.starts_at, ends_at=trial.ends_at,
                   access_until=last or trial.ends_at, code=trial.plan, version=None,
                   status="trial" if trial.starts_at <= now < trial.ends_at else "expired",
                   branch_limit=None, staff_limit=None)

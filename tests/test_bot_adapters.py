@@ -106,7 +106,7 @@ def test_limits_and_errors(monkeypatch):
 
 def test_openapi_bots():
     spec = create_app().openapi()
-    assert spec["info"]["version"] == "0.8.0"
+    assert spec["info"]["version"] == "0.9.0"
     for path in ("client/notifications", "business/reminders"):
         for verb in ("get", "put"):
             route = spec["paths"]["/api/v1/" + path][verb]

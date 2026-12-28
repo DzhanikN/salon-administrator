@@ -124,14 +124,17 @@ def test_manager_scope_and_replay(salon):
     def get(resource, **params):
         return http.get(BUSINESS + resource, headers=auth, params=params)
 
-    [first] = get("appointments").json()
+    page = get("appointments", limit=1).json()
+    [first] = page["items"]
+    assert page["next_offset"] is None
+    assert get("appointments/" + b["id"]).status_code == 404
+    assert get("appointments", branch_id=second).json() == {"items": [], "next_offset": None}
     assert first["contact"].endswith("@example.org")
     assert first == dict(a, client_name=None, contact=first["contact"], contact_verified=True)
     assert get("staff").json()[0]["branch_ids"] == [c.branch]
     assert get("staff", service_id=service).json() == []
     assert get("services", branch_id=second).json() == []
-    for resource, hidden in [("branches", second), ("services", service), ("offerings", offer),
-                             ("appointments", b["id"])]:
+    for resource, hidden in [("branches", second), ("services", service), ("offerings", offer)]:
         assert len(get(resource).json()) == 1
         assert get(resource + "/" + hidden).status_code == 404
     schedule = http.get(c.path + "schedule", headers=auth).json()
@@ -150,7 +153,7 @@ def test_manager_scope_and_replay(salon):
     assert http.put(path + "/branches", headers=c.auth, json={"branch_ids": [second]}).status_code == 200
     assert confirm(c, a, key=key, auth=auth).status_code == 404
     second_visit = dict(b, client_name=None, contact=first["contact"], contact_verified=True)
-    assert get("appointments").json() == [second_visit]
+    assert get("appointments").json() == {"items": [second_visit], "next_offset": None}
     moved = change(c, b, "reschedule", "13:00", owner=True, who=auth).json()
     assert moved["status"] == "pending"
     assert change(c, moved, owner=True, who=auth).json()["status"] == "cancelled"
@@ -267,8 +270,15 @@ def test_staff_permissions(salon, admin, monkeypatch):
     assert http.put(schedule, headers=c.auth, json={"shifts": [shift(c.branch)]}).status_code == 200
     hidden = book(c, staff_id=other).json()
     a, b = book(c).json(), book(c, start="10:00").json()
-    assert http.get(VISITS, headers=auth).json() == [dict(v, client_name=None) for v in (a, b)]
-    assert len(http.get(VISITS, headers=c.auth).json()) == 3
+    assert http.get(VISITS, headers=auth, params={"limit": 2}).json() == {
+        "items": [dict(v, client_name=None) for v in (a, b)], "next_offset": None}
+    assert http.get(VISITS, headers=auth, params={"staff_id": other}).json() == {
+        "items": [], "next_offset": None}
+    expected = sorted([a["id"], hidden["id"]]) + [b["id"]]
+    for i, visit_id in enumerate(expected):
+        page = http.get(VISITS, headers=c.auth, params={"limit": 1, "offset": i}).json()
+        assert [v["id"] for v in page["items"]] == [visit_id]
+        assert page["next_offset"] == (i + 1 if i < 2 else None)
     assert http.get(VISITS + "/" + a["id"], headers=auth).headers["etag"] == '"1"'
     assert http.get(VISITS + "/" + hidden["id"], headers=auth).status_code == 404
     assert http.get(VISITS, headers={**auth, **Catalog(http).public}).status_code == 401
@@ -298,7 +308,7 @@ def test_staff_branch_scope_and_rls(salon):
     assert c.http.put(url, headers=c.auth, json={"branch_ids": [second]}).status_code == 200
     assert c.http.get(c.path + "schedule", headers=auth).json()["shifts"] == []
     visit = book(c).json()
-    assert c.http.get(VISITS, headers=auth).json() == []
+    assert c.http.get(VISITS, headers=auth).json() == {"items": [], "next_offset": None}
     assert change(c, visit, "no-show", owner=True, who=auth).status_code == 404
     assert c.http.put(url, headers=c.auth, json={"branch_ids": [other.branch]}).status_code == 404
     c.patch("staff/" + c.staff, {"branch_ids": [c.branch]})

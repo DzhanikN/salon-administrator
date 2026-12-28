@@ -2,13 +2,15 @@ import re
 from dataclasses import dataclass
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel
 
 from app.modules.access.api import Principal, current_user, bearer, private, tenant_db
 from app.modules.access.security import Failure, failure_response
 from app.modules.bookings import service
-from app.modules.bookings.state import Create, ManagerView, ManualCreate, Reschedule, StaffView, View
+from app.modules.bookings.state import Create, ManagerView, ManualCreate, Reschedule, StaffView, Start, View, VisitStatus
 from app.modules.clients.api import authenticate
 from app.modules.clients.models import AccountSession, Guest
 from app.modules.companies.api import Error, Tenant
@@ -66,13 +68,27 @@ def create_manual(body: ManualCreate, response: Response, user: Principal = Depe
     return tagged(response, view)
 
 
+class BusinessPage(BaseModel):
+    items: list[ManagerView | StaffView]
+    next_offset: int | None
+
+
 @router.get("/business/appointments")
 def visits(branch_id: UUID | None = None, staff_id: UUID | None = None,
-           user: Principal = Depends(current_user)) -> list[ManagerView | StaffView]:
+           status: VisitStatus | None = None,
+           from_: Start | None = Query(None, alias="from"), to: Start | None = None,
+           limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, le=2147483647),
+           user: Principal = Depends(current_user)) -> BusinessPage:
     """Владелец видит компанию, менеджер — свои филиалы. Оба видят имя, контакт
     и признак проверки. Мастер видит только имя клиента в своих визитах.
+    Пересечение с [from, to), каждая граница необязательна, RFC 3339 со смещением.
+    Порядок по starts_at, id. Статус учитывает срок резерва. На последней странице next_offset=null.
     """
-    return service.business_visits(user, branch_id=branch_id, staff_id=staff_id)
+    if from_ is not None and to is not None and from_ >= to:
+        raise RequestValidationError([{"loc": ("query", "to"), "type": "invalid_range"}])
+    items = service.business_visits(user, branch_id=branch_id, staff_id=staff_id,
+                                    status=status, start=from_, end=to, limit=limit + 1, offset=offset)
+    return BusinessPage(items=items[:limit], next_offset=offset + limit if len(items) > limit else None)
 
 
 @router.get("/business/appointments/{visit_id}")

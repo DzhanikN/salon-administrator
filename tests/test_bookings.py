@@ -127,6 +127,13 @@ def test_boundary(salon, admin, monkeypatch, offset):
     assert confirm(c, visit, None).status_code == 428
     assert confirm(c, visit, '"2"').status_code == 412
     monkeypatch.setattr(service, "clock", lambda db: deadline + timedelta(microseconds=offset))
+    for status in ("expired", "pending"):
+        page = c.http.get(API + "/business/appointments", headers=c.auth, params={"status": status}).json()
+        if (offset >= 0) == (status == "expired"):
+            assert [(v["id"], v["status"]) for v in page["items"]] == [(visit["id"], status)]
+        else:
+            assert page == {"items": [], "next_offset": None}
+    assert counts(admin, c) == [1, 1, 1, 1]
     command = uuid4()
     result = confirm(c, visit, key=command)
     if offset < 0:
