@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
@@ -25,10 +26,16 @@ class Profile(BaseModel):
     timezone: str
 
 
+class FieldError(BaseModel):
+    field: str
+    reason: Literal["required", "out_of_range", "invalid_format", "invalid_choice", "invalid_range", "invalid"]
+
+
 class Error(BaseModel):
     code: str
     message: str
     request_id: UUID
+    details: list[FieldError] | None = None
 
 
 class CompanyNotFound(Exception):
@@ -37,7 +44,7 @@ class CompanyNotFound(Exception):
 
 async def not_found(request: Request, exc: CompanyNotFound) -> JSONResponse:
     error = Error(code="not_found", message="Профиль не найден", request_id=uuid4())
-    return JSONResponse(error.model_dump(mode="json"), status_code=404)
+    return JSONResponse(error.model_dump(mode="json", exclude_none=True), status_code=404)
 
 
 @dataclass(frozen=True)

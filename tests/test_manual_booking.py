@@ -175,18 +175,23 @@ def test_private_visit_views(salon, admin, caplog):
                  for item in full]
         for auth, expected in ((company.auth, full), (manager, full[:2]), (staff, names)):
             response = http.get(VISITS, headers=auth)
-            assert response.json() == expected
+            assert response.json() == {"items": expected, "next_offset": None}
+            for offset, item in enumerate(expected):
+                page = http.get(VISITS, headers=auth, params={"limit": 1, "offset": offset})
+                assert page.json() == {"items": [item],
+                                       "next_offset": offset + 1 if offset + 1 < len(expected) else None}
             assert response.headers["cache-control"] == "no-store"
             for item in expected:
                 assert http.get(VISITS + "/" + item["id"], headers=auth).json() == item
             assert http.get(VISITS + "/" + foreign[0]["id"], headers=auth).status_code == 404
-            assert http.get(VISITS, headers=auth, params={"branch_id": other.branch}).json() == []
+            assert http.get(VISITS, headers=auth, params={"branch_id": other.branch}).json() == {
+                "items": [], "next_offset": None}
             assert http.get(VISITS, headers={**auth, **other.public}).status_code == 401
         assert http.get(VISITS + "/" + full[2]["id"], headers=manager).status_code == 404
         for path, auth, expected in ((mp, manager, full), (sp, staff, names)):
             assert http.put(path + "/branches", headers=company.auth,
                             json={"branch_ids": [full[2]["branch_id"]]}).status_code == 200
-            assert http.get(VISITS, headers=auth).json() == expected[2:]
+            assert http.get(VISITS, headers=auth).json() == {"items": expected[2:], "next_offset": None}
             assert http.get(VISITS + "/" + full[0]["id"], headers=auth).status_code == 404
             assert http.delete(path, headers=company.auth).status_code == 204
         assert manual(company, manager, key, **fields).status_code == 401
@@ -209,3 +214,40 @@ def test_online_optional_name(salon):
         assert response.status_code == 422 and "secret" not in response.text
     for field in ("phone", "email", "contact_verified", "client_id"):
         assert book(salon, **{field: "secret"}).status_code == 422
+
+
+def test_calendar_page(salon):
+    c = salon
+    replace(c, shift(c.branch, "23:00", "02:00"))
+    first = book(c, start="23:30").json()
+    second = book(c, starts_at="2030-01-08T00:15:00+01:00").json()
+
+    def ids(**params):
+        response = c.http.get(VISITS, headers=c.auth, params=params)
+        assert response.status_code == 200
+        assert response.json()["next_offset"] is None
+        return [v["id"] for v in response.json()["items"]]
+
+    window = {"from": "2030-01-08T00:00:00+01:00", "to": "2030-01-07T23:15:00Z"}
+    assert ids(**window, limit=1, branch_id=c.branch, staff_id=c.staff, status="confirmed") == [first["id"]]
+    assert ids(**{"from": first["ends_at"]}, limit=100) == [second["id"]]
+    assert ids(to=first["starts_at"]) == []
+    assert ids(offset=2) == []
+    assert ids(status="cancelled") == []
+    assert ids(**{"from": "2030-01-07T17:00:00-06:00", "to": "2030-01-08T02:10:00+03:00"}) == [first["id"]]
+
+
+def test_invalid_calendar_filters(salon):
+    secret = "invalid-" + uuid4().hex
+    for field, value in (("from", "2030-01-07T00:00:00"), ("to", "1000000000"),
+                         ("status", secret), ("limit", 0), ("limit", 101), ("offset", -1),
+                         ("offset", 2**31), ("branch_id", secret), ("staff_id", secret)):
+        result = salon.http.get(VISITS, headers=salon.auth, params={field: value})
+        assert result.status_code == 422 and secret not in result.text
+        assert result.json()["code"] == "invalid_input"
+        assert result.json()["details"][0]["field"] == "query." + field
+    for end in ("2030-01-07T00:00:00Z", "2030-01-07T00:00:00+01:00"):
+        result = salon.http.get(VISITS, headers=salon.auth,
+                                params={"from": "2030-01-07T01:00:00+01:00", "to": end})
+        assert result.status_code == 422
+        assert result.json()["details"] == [{"field": "query.to", "reason": "invalid_range"}]

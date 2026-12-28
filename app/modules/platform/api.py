@@ -140,12 +140,11 @@ def logout(ctx: Auth) -> None:
 @router.get("/companies")
 def companies(ctx: Auth, limit: Limit = 50, offset: Offset = 0) -> list[Company]:
     rows = ctx.db.execute(text("""
-        SELECT c.id, c.slug, c.state, t.company_id FROM company c
-        LEFT JOIN trial t ON t.company_id=c.id ORDER BY c.slug LIMIT :limit OFFSET :offset
-    """), {"limit": limit, "offset": offset})
-    now = clock(ctx.db)
+        SELECT id, slug, state FROM company ORDER BY slug LIMIT :limit OFFSET :offset
+    """), {"limit": limit, "offset": offset}).all()
+    statuses = service.page_statuses(ctx.db, [r.id for r in rows], clock(ctx.db))
     return [Company(id=r.id, slug=r.slug, state=r.state,
-                    subscription=service.status(Tenant(r.id, ctx.db), now) if r.company_id else None)
+                    subscription=statuses.get(r.id))
             for r in rows]
 
 

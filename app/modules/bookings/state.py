@@ -70,6 +70,9 @@ class ManualCreate(Reservation, ContactFields):
         return self
 
 
+VisitStatus = Literal["pending", "confirmed", "expired", "completed", "cancelled", "no_show"]
+
+
 class View(BaseModel):
     source: Literal["online", "manual"] = "online"  # Снимки до миграции 0010.
     id: UUID
@@ -80,7 +83,7 @@ class View(BaseModel):
     ends_at: datetime
     created_at: datetime
     confirmation_deadline: datetime | None
-    status: Literal["pending", "confirmed", "expired", "completed", "cancelled", "no_show"]
+    status: VisitStatus
     version: int
     duration_minutes: int
     price_kopecks: int

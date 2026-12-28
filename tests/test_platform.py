@@ -4,14 +4,14 @@ from uuid import UUID, uuid4
 
 import pyotp
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.modules.access.security import clock
 from app.modules.companies.api import bind_company
 from app.modules.platform import api, bootstrap
-from app.modules.subscriptions.service import status
+from app.modules.subscriptions.service import page_statuses, status
 from tests.owner_support import API, admin, client, headers
 from tests.test_bookings import book, confirm, parse, pytestmark, salon
 from tests.test_calendar import c
@@ -118,6 +118,8 @@ def test_periods_and_revocation(client, operator, admin):
         for i, current in enumerate(history):
             start, end = parse(current["starts_at"]), parse(current["ends_at"])
             expected = "active" if i else "trial"
+            for moment in (start, end - step, end, end + step):
+                assert page_statuses(db, [tenant.company_id], moment)[tenant.company_id] == status(tenant, moment)
             assert status(tenant, start).status == expected
             assert status(tenant, end - step).status == expected
             assert status(tenant, end).status == ("expired" if i == 2 else "active")
@@ -199,3 +201,44 @@ def test_platform_openapi():
     spec = app.openapi()["paths"]
     assert spec[BASE + "plans"]["post"]["security"] == [{"PlatformBearer": []}]
     assert spec[OWNER]["get"]["security"] == [{"HTTPBearer": []}]
+
+
+def test_company_page_queries(client, operator):
+    for _ in range(5):
+        Catalog(client)
+    counts = []
+    statements = []
+
+    def count(*args):
+        statements.append(args[2])
+
+    engine = client.app.state.platform
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        for limit in (1, 5):
+            statements.clear()
+            response = client.get(BASE + "companies", headers=operator, params={"limit": limit})
+            assert response.status_code == 200
+            assert len(response.json()) == limit
+            counts.append(len(statements))
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert counts == [6, 6]
+
+
+def test_safe_validation_details(client):
+    secret = secrets.token_urlsafe(32)
+    key = uuid4().hex
+    body = {"email": secret, "password": secret * 7, "code": secret, key: secret, "token": secret}
+    for data in ({"json": body}, {"content": '{"' + key + '":"' + secret}):
+        response = client.post(LOGIN, headers=headers("platform"), **data)
+        assert response.status_code == 422
+        assert secret not in response.text and key not in response.text
+        error = response.json()
+        assert set(error) == {"code", "request_id", "message", "details"}
+        assert error["code"] == "invalid_input"
+        assert error["details"] == ([
+            {"field": "body.email", "reason": "invalid"},
+            {"field": "body.password", "reason": "out_of_range"},
+            {"field": "body.code", "reason": "out_of_range"},
+        ] if "json" in data else [])

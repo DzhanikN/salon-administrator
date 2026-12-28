@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, select, text
+from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.access.permissions import Principal
@@ -209,7 +209,8 @@ def business_query(user: Principal, action="visits"):
     return query
 
 
-def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=None):
+def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=None,
+                    status=None, start=None, end=None, limit=20, offset=0):
     query = business_query(user)
     for column, value in ((Appointment.id, visit_id), (Appointment.branch_id, branch_id),
                           (Appointment.staff_id, staff_id)):
@@ -217,9 +218,21 @@ def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=
             query = query.where(column == value)
     db = user.tenant.session
     now = clock(db)
-    views = []
+    if start is not None:
+        query = query.where(Appointment.ends_at > start)
+    if end is not None:
+        query = query.where(Appointment.starts_at < end)
+    effective = case(
+        (and_(Appointment.status == "pending", Appointment.confirmation_deadline <= now), "expired"),
+        else_=Appointment.status,
+    )
+    if status is not None:
+        query = query.where(effective == status)
     # Явная проекция исключает контакты из SQL для мастера.
-    query = query.with_only_columns(*(getattr(Appointment, name) for name in StaffView.model_fields))
+    query = query.with_only_columns(*(
+        effective.label("status") if name == "status" else getattr(Appointment, name)
+        for name in StaffView.model_fields
+    ))
     model = StaffView
     if user.member.role in {"owner", "branch_manager"}:
         model = ManagerView
@@ -229,11 +242,8 @@ def business_visits(user: Principal, *, visit_id=None, branch_id=None, staff_id=
             func.coalesce(Client.contact, Appointment.unverified_contact).label("contact"),
             Client.verified_at.is_not(None).label("contact_verified"),
         )
-    for visit in db.execute(query.order_by(Appointment.starts_at, Appointment.id)):
-        view = model.model_validate(visit, from_attributes=True)
-        if overdue(visit, now):
-            view.status = "expired"
-        views.append(view)
+    query = query.order_by(Appointment.starts_at, Appointment.id).limit(limit).offset(offset)
+    views = [model.model_validate(row, from_attributes=True) for row in db.execute(query)]
     if visit_id and not views:
         raise Failure(404, "not_found")
     return views
