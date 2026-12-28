@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index
+from sqlalchemy import DateTime, ForeignKey, Index, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -9,9 +9,19 @@ from app.core.database import Base
 timestamp = DateTime(timezone=True)
 
 
+class RecoveryBoundary(Base):
+    __tablename__ = "recovery_boundary"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    restored_at: Mapped[datetime] = mapped_column(timestamp)
+
+
 class Job(Base):
     __tablename__ = "contact_delivery"
-    __table_args__ = (Index("contact_due", "company_id", "state", "due_at"),)
+    __table_args__ = (
+        Index("contact_due", "company_id", "state", "due_at"),
+        Index("contact_cleanup", "expires_at", postgresql_where=text("state IN ('ready','sending')")),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     company_id: Mapped[UUID | None] = mapped_column(ForeignKey("company.id", ondelete="CASCADE"))
@@ -43,5 +53,5 @@ class Bucket(Base):
     __tablename__ = "delivery_bucket"
 
     bucket: Mapped[str] = mapped_column(primary_key=True)
-    until: Mapped[datetime] = mapped_column(timestamp)
+    until: Mapped[datetime] = mapped_column(timestamp, index=True)
     count: Mapped[int]

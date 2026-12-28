@@ -73,6 +73,21 @@ jobs:
       - name: Run full pytest suite and reject skipped tests
         shell: bash
         run: |
+          # Берём утилиты из того же образа, что и сервер. Архив виден по пути pytest.
+          export TMPDIR="$RUNNER_TEMP/recovery"
+          mkdir -p "$TMPDIR" "$RUNNER_TEMP/pg-bin"
+          for tool in pg_dump pg_restore psql; do
+            cat > "$RUNNER_TEMP/pg-bin/$tool" <<'EOF'
+          #!/bin/bash
+          exec docker run --rm --network host --user "$(id -u):$(id -g)" -e PGPASSWORD \
+            -v "$TMPDIR:$TMPDIR" -v "$PWD/scripts:/work/scripts:ro" -w /work \
+            postgres:16 "$(basename "$0")" "$@"
+          EOF
+            chmod +x "$RUNNER_TEMP/pg-bin/$tool"
+          done
+          export PATH="$RUNNER_TEMP/pg-bin:$PATH"
+          pg_dump --version | grep -F 'PostgreSQL) 16.'
+          pg_restore --version | grep -F 'PostgreSQL) 16.'
           python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" | tee "$RUNNER_TEMP/pytest.log"
           python scripts/check_ci_tests.py "$RUNNER_TEMP/pytest.xml" "$RUNNER_TEMP/pytest.log"
           summary=$(tail -n 1 "$RUNNER_TEMP/pytest.log" | tr -d '=')

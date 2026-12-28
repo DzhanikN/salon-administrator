@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
+from sqlalchemy.dialects.postgresql import insert
 
 from app.modules.access.security import clock
 from app.modules.delivery.email import Email, TestMailbox
@@ -68,6 +69,16 @@ class Delivery:
         if job.kind == "otp":
             return Verification(job.id, SecretStr(raw["to"]), secret)
         return Email(raw["to"], job.kind, raw["host"], secret)
+
+
+def enqueue_alert(db, delivery, cid, key, recipient, host, end, deadline):
+    payload = dict(identity=[str(key), str(cid), "subscription", "email"],
+                   to=recipient, host=host, secret=end)
+    db.execute(insert(Job).values(
+        id=key, company_id=cid, channel="email", kind="subscription", state="ready",
+        payload=delivery.cipher.encrypt(json.dumps(payload).encode()), attempts=0,
+        due_at=clock(db), expires_at=deadline,
+    ).on_conflict_do_nothing(index_elements=[Job.id]))
 
 
 def enqueue(request, tasks, db, company_id, message, expires, reserved_on=None):

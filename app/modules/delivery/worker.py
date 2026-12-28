@@ -22,6 +22,7 @@ from app.modules.companies.api import bind_company
 from app.modules.delivery.limits import reserve_sms
 from app.modules.delivery.models import Job
 from app.modules.delivery.queue import Delivery
+from app.modules.subscriptions.alerts import pending
 
 
 def scope(db, cid, slug):
@@ -37,6 +38,11 @@ def scope(db, cid, slug):
 def current(db, job, message, delivery):
     """Проверка полномочия перед фиксацией попытки."""
     cid = job.company_id
+    if job.kind == "subscription":
+        slug = slug_from_host(message.host, delivery.base)
+        return (resolve(db, slug) == cid and pending(db, cid, slug, delivery) ==
+                (job.id, message.recipient, message.host,
+                 message.token.get_secret_value(), job.expires_at))
     if job.kind == "otp":
         challenge = db.get(Challenge, (cid, job.id))
         if not challenge:
@@ -156,9 +162,10 @@ def process(engine, delivery, cid, key=None, slug=None):
         return True
 
 
-def run(engine, delivery, slug, limit=100):
+def run(engine, delivery, slug, limit=100, *, clean=True):
     with Session(engine) as db, db.begin():
-        db.execute(text("SELECT public.clean_delivery()"))
+        if clean:
+            db.execute(text("SELECT public.clean_delivery()"))
         cid = None
         if slug != "register":
             slug = normalize_slug(slug)

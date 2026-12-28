@@ -4,7 +4,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 from app.modules.access.security import Failure
@@ -22,6 +22,7 @@ class Vault:
         self.cipher = Fernet(key.encode())
 
     def put(self, db: Session, connection: UUID, token: str, secret: str) -> UUID:
+        db.execute(text("SELECT pg_advisory_xact_lock_shared(2020, 14)"))
         ref = uuid4()
         payload = self.cipher.encrypt(f"{connection}:{ref}:{secret}:{token}".encode())
         try:
@@ -53,4 +54,5 @@ class Vault:
             logging.getLogger(__name__).error("Bot vault cleanup required")
 
     def retire(self, db: Session, ref: UUID):
+        db.execute(text("SELECT pg_advisory_xact_lock_shared(2020, 14)"))
         event.listen(db, "after_commit", lambda _: self.erase(ref), once=True)

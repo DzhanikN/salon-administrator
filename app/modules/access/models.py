@@ -28,7 +28,7 @@ class Attempt(Base):
     __tablename__ = "auth_attempt"
 
     bucket: Mapped[str] = mapped_column(primary_key=True)
-    until: Mapped[datetime] = mapped_column(timestamp)
+    until: Mapped[datetime] = mapped_column(timestamp, index=True)
     count: Mapped[int]
 
 
@@ -80,5 +80,5 @@ class LoginSession(Base):
     company_id: Mapped[UUID] = mapped_column(primary_key=True)
     digest: Mapped[str] = mapped_column(primary_key=True)
     member_id: Mapped[UUID]
-    expires_at: Mapped[datetime] = mapped_column(timestamp)
+    expires_at: Mapped[datetime] = mapped_column(timestamp, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(timestamp)
