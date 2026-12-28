@@ -35,7 +35,7 @@ def scope(db, cid, slug):
 
 
 def current(db, job, message, delivery):
-    """Проверка полномочия под блокировкой вплоть до ответа транспорта."""
+    """Проверка полномочия перед фиксацией попытки."""
     cid = job.company_id
     if job.kind == "otp":
         challenge = db.get(Challenge, (cid, job.id))
@@ -108,17 +108,21 @@ def process(engine, delivery, cid, key=None, slug=None):
             except Failure:
                 finish(job, "limited")
                 return True
-        key = job.id
+        key, channel = job.id, job.channel
         job.attempts += 1
         job.state, job.due_at = "sending", now + timedelta(minutes=3)
+        attempt, deadline = job.attempts, job.due_at
 
-    # После фиксации sending автоматического перезахвата нет. Даже при потере
-    # транзакции с ответом поставщика нельзя считать попытку неотправленной.
+    attempt_query = select(Job).where(
+        Job.company_id == cid, Job.id == key, Job.state == "sending",
+        Job.attempts == attempt, Job.due_at == deadline,
+    ).with_for_update()
+    # Квоты SMS уже зафиксированы. Не держим их при проверке диалога и кода.
     with Session(engine) as db, db.begin():
         if not scope(db, cid, slug):
             return True
-        job = db.get(Job, key, with_for_update=True)
-        if not job or job.state != "sending" or job.company_id != cid:
+        job = db.scalar(attempt_query)
+        if not job:
             return True
         valid = current(db, job, message, delivery)
         now = clock(db)
@@ -126,11 +130,22 @@ def process(engine, delivery, cid, key=None, slug=None):
                 or job.channel == "sms" and job.reserved_on != now.date()):
             finish(job, "cancelled")
             return True
-        try:
-            result = delivery.send(job.channel, message)
-        except Exception:
-            # Исключение внешнего транспорта может содержать секрет или адрес.
-            result = "uncertain"
+
+    # Номер попытки и срок задают версию отправки. sending не перезахватывается.
+    try:
+        result = delivery.send(channel, message)
+    except Exception:
+        result = "uncertain"
+
+    with Session(engine) as db, db.begin():
+        if not scope(db, cid, slug):
+            return True
+        job = db.scalar(attempt_query)
+        if not job:
+            return True
+        if min(job.due_at, job.expires_at) <= clock(db):
+            finish(job, "uncertain")
+            return True
         if result == "temporary":
             retry = clock(db) + timedelta(seconds=10 * job.attempts)
             if job.attempts < 3 and retry < job.expires_at:

@@ -60,7 +60,7 @@ def throttle(request: Request, operation: str, account: str | None = None, *,
     limits = [(f"{operation}:{origin}", 60)]
     if account:
         limits.append((f"{operation}:account:{account}", 5))
-    engine = request.app.state.platform if platform else request.app.state.engine
+    engine = request.app.state.platform if platform else request.app.state.attempts
     take = text("SELECT public.take_platform_attempt(:bucket)" if platform
                 else "SELECT public.take_auth_attempt(:bucket)")
     with engine.begin() as conn:

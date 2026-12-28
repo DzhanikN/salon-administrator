@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     sms_ru_sender: str = ""
     delivery_timeout: int = Field(default=5, ge=1, le=30)
 
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=2, ge=0, le=100)
+    db_counter_size: int = Field(default=2, ge=1, le=20)
+    db_pool_timeout: float = Field(default=3, gt=0, le=60)
+    db_connect_timeout: int = Field(default=3, ge=2, le=60)
+    db_statement_ms: int = Field(default=15000, ge=100, le=300000)
+    db_lock_ms: int = Field(default=5000, ge=100, le=60000)
+    db_idle_ms: int = Field(default=30000, ge=1000, le=300000)
+
     postgres_host: str = Field(min_length=1)
     postgres_port: int = Field(ge=1, le=65535)
     postgres_db: str = Field(min_length=1)

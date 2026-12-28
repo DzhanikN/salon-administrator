@@ -66,11 +66,11 @@ def connect(request: Request, channel: Channel, body: Token,
     # установку с тем же адресом, даже если провайдер уже принял запрос.
     tenant_scope = contextmanager(tenant_context)
     with tenant_scope(request) as tenant:
-        user = owner_only(current_user(credentials, tenant))
+        user = owner_only(current_user(request, credentials, tenant))
         bots = configured(request)
         key = bots.reserve(user, channel, body.token.get_secret_value())
     with tenant_scope(request) as tenant:
-        user = owner_only(current_user(credentials, tenant))
+        user = owner_only(current_user(request, credentials, tenant))
         return Info.model_validate(bots.manage(user, channel, "connect", key=key))
 
 

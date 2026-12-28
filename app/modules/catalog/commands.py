@@ -10,7 +10,7 @@ from app.modules.calendar.service import check_detach, lock_settings, recheck_zo
 from app.modules.catalog.models import Branch, Offering, Service, Staff, StaffBranch
 from app.modules.catalog.queries import detail
 from app.modules.companies.api import Tenant
-from app.modules.subscriptions.service import check_capacity, lock_subscription
+from app.modules.subscriptions.service import check_capacity, lock, lock_subscription
 
 
 def find(tenant: Tenant, model, item_id: UUID):
@@ -76,6 +76,8 @@ def create(owner: Principal, model, body, key: UUID | None):
         lock_subscription(tenant)
     signature = None
     if key is not None:
+        # После ожидания следующий SELECT в READ COMMITTED видит результат победителя.
+        lock(db, f"catalog:{tenant.company_id}:{model.__tablename__}:{key}")
         signature = digest(json.dumps(body.model_dump(mode="json"), sort_keys=True))
         existing = db.scalar(select(model).where(
             model.company_id == tenant.company_id, model.creation_key == key,
