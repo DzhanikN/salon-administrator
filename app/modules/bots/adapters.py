@@ -1,6 +1,7 @@
 """Синхронный транспорт без перенаправлений, журналирования URL и слепых повторов."""
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -12,14 +13,25 @@ from hashlib import sha256
 
 from typing import Protocol
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+log = logging.getLogger(__name__)
+MAX_RETRY = 3600
+INDEFINITE = 10**12
 
 
 class ProviderError(Exception):
     def __init__(self, retry_after: int | None = None, *, uncertain=False):
         self.uncertain = uncertain
         self.retry_after = retry_after
+        self.hold = None
+        if retry_after is not None:
+            self.retry_after = retry_delay(retry_after, 60)
+            if self.retry_after is None:
+                self.hold = min(retry_after, INDEFINITE)
 
 
 @dataclass(frozen=True)
@@ -56,14 +68,30 @@ class Messenger(Protocol):
     def answer(self, token: str, callback_id: str) -> None: ...
 
 
-def retry_delay(value, fallback):
-    if re.fullmatch(r"[0-9]{1,9}", str(value)):
-        return int(value)
+def _seconds(value, fallback):
+    if type(value) is int:
+        return min(INDEFINITE, max(1, value)) if value >= 0 else fallback
+    if not isinstance(value, str):
+        return fallback
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0")
+        return INDEFINITE if len(digits) > 12 else max(1, int(digits or "0"))
     try:
         until = parsedate_to_datetime(value)
         return max(1, ceil((until - datetime.now(timezone.utc)).total_seconds()))
     except (ValueError, TypeError, OverflowError, AttributeError):
         return fallback
+
+
+def retry_delay(value, fallback):
+    delay = _seconds(value, fallback)
+    return delay if delay <= MAX_RETRY else None
+
+
+def retry_error(*values, fallback):
+    delay = max(_seconds(value, 0) for value in values) or fallback
+    return ProviderError(delay)
 
 
 def request(host, method, path, headers, body):
@@ -72,16 +100,17 @@ def request(host, method, path, headers, body):
         conn.request(method, path, json.dumps(body) if body is not None else None,
                      {"Content-Type": "application/json", **headers})
         response = conn.getresponse()
-        raw = response.read(1_048_577)
         if response.status == 429:
-            delay = retry_delay(response.getheader("Retry-After"), 0)
+            body_delay = None
             try:
-                delay = max(delay, retry_delay(json.loads(raw)["parameters"]["retry_after"], 0))
-            except (ValueError, KeyError, TypeError, RecursionError):
+                raw = response.read(1_048_577)
+                body_delay = json.loads(raw, parse_int=str)["parameters"]["retry_after"]
+            except (HTTPException, OSError, ValueError, KeyError, TypeError, RecursionError):
                 pass
-            raise ProviderError(delay or 60)
+            raise retry_error(response.getheader("Retry-After"), body_delay, fallback=60)
         if 500 <= response.status < 600:
-            raise ProviderError(retry_delay(response.getheader("Retry-After"), 5))
+            raise retry_error(response.getheader("Retry-After"), fallback=5)
+        raw = response.read(1_048_577)
         if response.status == 408 or len(raw) > 1_048_576:
             raise ProviderError(uncertain=True)
         if response.status != 200:
@@ -121,17 +150,26 @@ class Transport:
         adapter.connection_id = key
         return adapter
 
-    def reserve(self, keys, pause=0):
+    def reserve(self, keys, pause=0, ticket=None, hold=None):
         if self.engine is None:
             raise ProviderError()
-        # Отказ откатывает все резервы. Сеть не удерживает блокировки счётчиков.
+        # Маркер и все окна фиксируются вместе. Сеть не занимает соединение.
         with self.engine.begin() as db:
-            for key, capacity in keys:
-                delay = db.scalar(text("SELECT public.bot_slot(:key,:capacity,:pause)"),
-                                  dict(key=sha256(key.encode()).hexdigest(),
-                                       capacity=capacity, pause=pause))
+            if ticket is not None:
+                db.execute(text("SELECT public.bot_finish(:key,:ticket,:pause,:hold)"),
+                           dict(key=keys[0][0], ticket=ticket, pause=pause, hold=hold))
+                return
+            ticket = uuid4()
+            for index, (key, capacity) in enumerate(keys):
+                if index == 0:
+                    delay = db.scalar(text("SELECT public.bot_begin(:key,:ticket)"),
+                                      dict(key=key, ticket=ticket))
+                else:
+                    delay = db.scalar(text("SELECT public.bot_slot(:key,:capacity,0)"),
+                                      dict(key=key, capacity=capacity))
                 if delay:
                     raise Throttled(delay)
+            return ticket
 
     def limited_call(self, token, chat, *args):
         identity = self.connection_id or sha256(token.encode()).hexdigest()
@@ -142,13 +180,32 @@ class Transport:
         if self.channel == "max":
             scopes.append(("max:api", 30))
 
-        self.reserve(scopes)
+        scopes = [(sha256(key.encode()).hexdigest(), capacity) for key, capacity in scopes]
+        bucket = scopes[0][0]
+        try:
+            ticket = self.reserve(scopes)
+        except SQLAlchemyError:
+            log.error("Bot reserve failed bucket=%s", bucket)
+            raise Throttled(5) from None
+
+        pause, hold = 0, None
         try:
             return self.call(*args)
         except ProviderError as exc:
-            if exc.retry_after is not None:
-                self.reserve([(bot, 25)], max(1, exc.retry_after))
+            pause, hold = exc.retry_after or 0, exc.hold
+            if hold is not None:
+                log.error("Bot requires manual recovery bucket=%s seconds=%s", bucket,
+                          hold if hold < INDEFINITE else "unbounded")
             raise
+        finally:
+            # Повторяем только запись результата. UUID защищает следующий вызов
+            # при потере подтверждения COMMIT. При двух отказах остаётся запрет.
+            for attempt in range(2):
+                try:
+                    self.reserve(scopes, pause, ticket, hold)
+                    break
+                except SQLAlchemyError:
+                    log.error("Bot receipt failed bucket=%s attempt=%d pause=%d", bucket, attempt + 1, pause)
 
     def call(self, *args):
         return request(*args)

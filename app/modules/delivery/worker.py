@@ -39,7 +39,10 @@ def current(db, job, message, delivery):
     """Проверка полномочия перед фиксацией попытки."""
     cid = job.company_id
     if job.kind == "subscription":
-        slug = slug_from_host(message.host, delivery.base)
+        try:
+            slug = slug_from_host(message.host, delivery.base)
+        except ValueError:
+            return False
         return (resolve(db, slug) == cid and pending(db, cid, slug, delivery) ==
                 (job.id, message.recipient, message.host,
                  message.token.get_secret_value(), job.expires_at))
@@ -162,10 +165,15 @@ def process(engine, delivery, cid, key=None, slug=None):
         return True
 
 
+def clean_delivery(engine):
+    with engine.begin() as db:
+        db.execute(text("SELECT public.clean_delivery()"))
+
+
 def run(engine, delivery, slug, limit=100, *, clean=True):
+    if clean:
+        clean_delivery(engine)
     with Session(engine) as db, db.begin():
-        if clean:
-            db.execute(text("SELECT public.clean_delivery()"))
         cid = None
         if slug != "register":
             slug = normalize_slug(slug)

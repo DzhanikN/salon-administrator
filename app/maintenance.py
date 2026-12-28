@@ -5,6 +5,7 @@ import logging
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from time import monotonic
 
 from sqlalchemy import text
 
@@ -28,7 +29,7 @@ def clean(engine):
         db.execute(text("SELECT public.clean_service()"))
 
 
-def serve(engine, delivery, bots, stop, *, once=False, delay=2):
+def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval=60):
     errors = 0
 
     def attempt(name, operation, *args, **kwargs):
@@ -49,11 +50,16 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2):
             failed += attempt("bots", notifications.run, engine, slug, bots, BATCH)
         return failed
 
+    next_cleanup = None
     cursor = ""
     with ThreadPoolExecutor(max_workers=4) as pool:
         while not stop.is_set():
-            errors += attempt("cleanup", clean, engine)
-            errors += attempt("register", contacts.run, engine, delivery, "register", BATCH)
+            now = monotonic()
+            if next_cleanup is None or (not once and now >= next_cleanup):
+                next_cleanup = now + cleanup_interval
+                errors += attempt("cleanup", clean, engine)
+                errors += attempt("delivery cleanup", contacts.clean_delivery, engine)
+            errors += attempt("register", contacts.run, engine, delivery, "register", BATCH, clean=False)
             try:
                 with engine.connect() as db:
                     page = db.scalars(text(
@@ -96,7 +102,7 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     engine = build_engine(settings)
     try:
-        return serve(engine, delivery, bots, stop, once=args.once)
+        return serve(engine, delivery, bots, stop, once=args.once, cleanup_interval=settings.cleanup_interval)
     finally:
         engine.dispose()
         if rates:
