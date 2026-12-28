@@ -16,13 +16,13 @@ session = Table(
     "platform_session", Base.metadata,
     Column("digest", String, primary_key=True),
     Column("actor", Uuid, ForeignKey("platform_admin.id"), nullable=False),
-    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
     Column("revoked_at", DateTime(timezone=True)),
 )
 attempt = Table(
     "platform_attempt", Base.metadata,
     Column("bucket", String, primary_key=True),
-    Column("until", DateTime(timezone=True), nullable=False),
+    Column("until", DateTime(timezone=True), nullable=False, index=True),
     Column("count", Integer, nullable=False),
 )
 audit = Table(

@@ -43,9 +43,13 @@ def claim(engine, slug, cid, connection_id=None):
             scope.append(Reply.connection_id == connection_id)
         now = clock(db)
         # После начала сетевой попытки сбой может означать потерю квитанции.
-        db.execute(update(Reply).where(
+        expired = select(Reply.id).where(
             *scope, Reply.phase == "sending", Reply.due_at <= now
-        ).values(phase="uncertain", error="lost_receipt", lease=None))
+        ).order_by(Reply.due_at, Reply.id).limit(100).with_for_update(skip_locked=True)
+        db.execute(update(Reply).where(
+            Reply.id.in_(expired)
+        ).values(phase="uncertain", error="lost_receipt", lease=None)
+          .execution_options(synchronize_session=False))
         job = db.scalar(select(Reply).where(
             *scope, Reply.phase.in_(("ready", "leased")), Reply.due_at <= now,
             ~Reply.sent, text("""(bot_reply.payload ? 'callback_id' OR NOT EXISTS (
@@ -221,7 +225,7 @@ def run(engine, slug, bots, limit=100):
         cid = resolve(db, slug)
         if not cid:
             return 0
-        schedule(bind_company(db, cid))
+        schedule(bind_company(db, cid), limit)
         connections = db.scalars(select(Connection.id).where(Connection.company_id == cid)).all()
     count = 0
     budget = Lock()

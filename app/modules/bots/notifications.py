@@ -102,7 +102,7 @@ def enqueue_status(tenant, visit, action):
                      payload={"action": action}))
 
 
-def schedule(tenant):
+def schedule(tenant, limit=100):
     """Материализуем только наступившие сроки. При простое берём ближайший к визиту."""
     tenant.session.execute(text("""
         INSERT INTO bot_reply(company_id,connection_id,user_id,generation,chat_id,
@@ -123,10 +123,13 @@ def schedule(tenant):
                 greatest(h.occurred_at,c.chosen_at,p.changed_at,a.linked_at) AND :now
         ) due
         WHERE a.company_id=:cid AND a.account_id=a.client_id AND a.source='online'
+          AND NOT EXISTS (SELECT FROM recovery_boundary
+                          WHERE restored_at >= r.starts_at - make_interval(hours=>due.hours))
           AND r.starts_at>:now AND due.hours IS NOT NULL
           AND NOT EXISTS (
               SELECT FROM bot_reply q WHERE (q.company_id,q.appointment_id,q.version,q.hours)
                   =(a.company_id,a.id,a.version,due.hours)
           )
+        ORDER BY r.starts_at,a.id LIMIT :limit
         ON CONFLICT ON CONSTRAINT reply_once DO NOTHING
-    """), dict(cid=tenant.company_id, now=clock(tenant.session)))
+    """), dict(cid=tenant.company_id, now=clock(tenant.session), limit=limit))

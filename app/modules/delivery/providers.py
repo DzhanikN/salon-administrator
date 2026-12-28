@@ -3,6 +3,7 @@
 import json
 import smtplib
 import ssl
+from datetime import datetime
 from email.message import EmailMessage
 from http.client import HTTPException, HTTPSConnection
 from typing import Literal, Protocol
@@ -20,6 +21,11 @@ class Provider(Protocol):
 
 
 def content(message):
+    if isinstance(message, Email) and message.purpose == "subscription":
+        end = datetime.fromisoformat(message.token.get_secret_value())
+        return message.recipient, "Срок подписки истекает", (
+            f"Подписка {message.host} действует до {end:%d.%m.%Y %H:%M} UTC. "
+            "Чтобы продолжать принимать новые записи, продлите подписку.")
     if isinstance(message, Verification):
         return message.recipient.get_secret_value(), "Подтверждение контакта", (
             f"Код подтверждения: {message.code.get_secret_value()}. Действует 5 минут. "

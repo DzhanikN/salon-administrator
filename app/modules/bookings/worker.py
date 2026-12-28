@@ -18,7 +18,7 @@ def resolve(db, slug):
     return db.scalar(text("SELECT public.resolve_company(:slug)"), {"slug": slug})
 
 
-def run(engine, slug: str) -> int:
+def run(engine, slug: str, limit=100) -> int:
     slug = normalize_slug(slug)
     with Session(engine) as db, db.begin():
         cid = resolve(db, slug)
@@ -28,7 +28,7 @@ def run(engine, slug: str) -> int:
         due = db.execute(select(Appointment.id, Appointment.version).where(
             Appointment.company_id == cid, Appointment.status == "pending",
             Appointment.confirmation_deadline <= clock(db),
-        ).order_by(Appointment.confirmation_deadline, Appointment.id).limit(100)).all()
+        ).order_by(Appointment.confirmation_deadline, Appointment.id).limit(limit)).all()
     count = 0
     for visit_id, version in due:
         with Session(engine) as db, db.begin():
