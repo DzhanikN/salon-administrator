@@ -19,7 +19,7 @@ from app.modules.catalog import commands, schemas
 from app.modules.companies.api import bind_company
 from app.modules.delivery import worker as delivery
 from tests.owner_support import admin, client
-from tests.test_bookings import pytestmark, salon
+from tests.test_bookings import book, counts, pytestmark, salon
 from tests.test_bot_flow import Chat
 from tests.test_bots import providers
 from tests.test_calendar import c
@@ -152,6 +152,48 @@ def test_slow_provider(salon, providers, admin, small, monkeypatch, channel):
         assert not task.done()
         assert task.result() == 1
     assert run() == 0
+
+
+def test_booking_while_other_company_sends(salon, providers, admin, small, monkeypatch):
+    sender = Catalog(salon.http)
+    assert sender.cid != salon.cid
+    slug = sender.public["Host"].split(".")[0]
+    state = salon.http.app.state
+    assert state.engine is small
+    Chat(sender, providers, admin, "telegram").send("/start")
+    fake = providers["telegram"]
+    reply = fake.reply
+    entered, release = Event(), Event()
+
+    def blocked_reply(*args):
+        entered.set()
+        if not release.wait(timeout=15):
+            raise TimeoutError("Не получено разрешение завершить отправку")
+        reply(*args)
+
+    monkeypatch.setattr(fake, "reply", blocked_reply)
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(bots.run, small, slug, state.bots)
+        try:
+            assert entered.wait(timeout=5)
+            key = uuid4()
+            created = book(salon, key=key)
+            assert created.status_code == 201
+            repeated = book(salon, key=key)
+            assert repeated.status_code == 201 and repeated.json() == created.json()
+            assert counts(admin, salon) == [1, 1, 1, 1]
+            assert counts(admin, sender) == [0, 0, 0, 0]
+            assert not worker.done() and not fake.sent
+        finally:
+            release.set()
+        assert worker.result(timeout=5) == 1
+
+    assert bots.run(small, slug, state.bots) == 0
+    assert len(fake.sent) == 1
+    with admin.connect() as db:
+        assert db.execute(text("SELECT phase, attempts FROM bot_reply WHERE company_id=:cid"),
+                          {"cid": sender.cid}).one() == ("sent", 1)
+    assert counts(admin, salon) == [1, 1, 1, 1]
 
 
 def test_catalog_keys_and_capacity(client, operator, admin):
