@@ -73,15 +73,23 @@ assert sock.recv(256).startswith(b"HTTP/1.1 400")
 PY
 if dc run -T --rm --no-deps -e APP_ENV=test scheduler; then exit 1; fi
 dc exec -T db psql -X -U postgres -d salon -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+INSERT INTO bot_rate(bucket,starts,until,ticket,resume_after) VALUES
+    ('stale',ARRAY[now()-interval '6 minutes'],'infinity',gen_random_uuid(),NULL),
+    ('unknown','{}','infinity',gen_random_uuid(),NULL),
+    ('paused','{}','infinity',gen_random_uuid(),'infinity');
 SET ROLE salon_monitor;
 DO $$
+DECLARE metrics jsonb := telemetry.snapshot();
 BEGIN
  IF has_any_column_privilege('public.bot_reply','SELECT')
     OR has_any_column_privilege('public.contact_delivery','SELECT')
     OR has_any_column_privilege('public.bot_rate','SELECT')
-    OR (telemetry.snapshot() #>> '{queues,bot,uncertain}')::int <> 2
+    OR has_database_privilege(current_database(),'TEMP')
+    OR NOT metrics @> '{"stale":1,"unknown":1,"paused":1,"queues":{"bot":{"uncertain":2,"pending":2}}}'
  THEN RAISE EXCEPTION 'monitor privilege or counts'; END IF;
 END $$;
+ROLLBACK;
 SQL
 dc stop monitor
 sudo touch -d '5 minutes ago' "$STATE/metrics/current"
@@ -114,6 +122,9 @@ archive=$(sudo find "$STATE/backups" -name manifest.age -printf '%h')
 export STATE="$RUNNER_TEMP/restore" COMPOSE_PROJECT_NAME=drill-ci
 sudo python3 deploy/prepare.py "$STATE"
 sudo chmod 711 "$STATE"
+if admin deploy/restore.sh "$archive"; then exit 1; fi
+test -z "$(dc ps -aq)"
+echo "OK wrong key set rejected before creating containers"
 for key in vault otp delivery totp; do sudo cp -p "$source_dir/$key" "$STATE/$key"; done
 admin deploy/restore.sh "$archive"
 dc up -d --wait --no-deps api scheduler

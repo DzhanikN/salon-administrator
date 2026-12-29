@@ -22,7 +22,8 @@ def seed(db, vault, cid, number):
                dict(cid=cid, hook=hook))
     db.execute(text("""
         INSERT INTO bot_reply(company_id,connection_id,user_id,generation,chat_id,payload,phase,due_at)
-        SELECT :cid,:hook,1,gen_random_uuid(),1,'{}',p,now()+interval '1 day'
+        SELECT :cid,:hook,1,gen_random_uuid(),1,'{}',p,
+               CASE WHEN p='ready' THEN now()+interval '1 day' ELSE now()-interval '1 day' END
         FROM unnest(ARRAY['ready','uncertain']) p
     """), dict(cid=cid, hook=hook))
 

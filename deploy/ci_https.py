@@ -67,7 +67,7 @@ def main():
                                         "X-Forwarded-Proto": "http", "X-Forwarded-For": marker})
         assert status == 200 and "Strict-Transport-Security" in headers and "Мята".encode() in body
         forbidden = browser_checks(call, mail.receive, marker, os.environ["PIN"],
-                                   "https://" + MINT, "https://" + IRIS)
+                                   "https://" + MINT, "https://" + IRIS, mock_page=True)
         logs = subprocess.check_output(["docker", "compose", "-f", "compose.production.yaml", "logs"],
                                        stderr=subprocess.STDOUT)
         assert not any(token.encode() in logs for token in forbidden)

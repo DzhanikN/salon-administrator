@@ -78,14 +78,15 @@ def checks(context, delivery, marker, pin):
     return browser_checks(call, receive, marker, pin, ORIGIN, OTHER)
 
 
-def browser_checks(call, receive, marker, pin, origin, other):
+def browser_checks(call, receive, marker, pin, origin, other, *, mock_page=False):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=[
             "--no-proxy-server", "--host-resolver-rules=MAP *.salon.test 127.0.0.1",
             "--ignore-certificate-errors-spki-list=" + pin])
         page = browser.new_page()
-        page.route("**/browser", lambda route: route.fulfill(
-            content_type="text/html", body="<!doctype html><title>CI</title>"))
+        if mock_page:
+            page.route("**/browser", lambda route: route.fulfill(
+                content_type="text/html", body="<!doctype html><title>CI</title>"))
         page.goto(origin + "/browser")
 
         def fetch(path, method="GET", data=None, headers=None):
