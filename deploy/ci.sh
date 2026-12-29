@@ -6,15 +6,8 @@ dc() { docker compose -f compose.production.yaml "$@"; }
 trap 'dc ps -a; dc logs --tail 8 scheduler monitor api migrate nginx' ERR
 sudo python3 deploy/prepare.py "$STATE"
 sudo chmod 711 "$STATE"
-sudo openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj '/CN=salon.test' \
-    -addext 'subjectAltName=DNS:salon.test,DNS:*.salon.test' \
-    -keyout "$STATE/tls/key.pem" -out "$STATE/tls/cert.pem" 2>/dev/null
-sudo chown 10002:10002 "$STATE"/tls/{key,cert}.pem
 export TEST_CA="$RUNNER_TEMP/ca.pem" CA_BUNDLE=/tmp/ca.pem
-sudo cp "$STATE/tls/cert.pem" "$TEST_CA"
-export PIN
-PIN=$(openssl x509 -in "$TEST_CA" -pubkey -noout | openssl pkey -pubin -outform DER |
-    openssl dgst -sha256 -binary | openssl base64)
+bash deploy/ci_tls.sh init
 echo '127.0.0.1 salon.test register.salon.test mint.salon.test iris.salon.test' | sudo tee -a /etc/hosts >/dev/null
 python - <<'PY' | sudo tee "$STATE/channels" >/dev/null
 import json
@@ -50,14 +43,14 @@ PY
 curl -fsS --noproxy '*' --cacert "$RUNNER_TEMP/ca.pem" --resolve register.salon.test:443:127.0.0.1 \
     https://register.salon.test/health/ready
 dc run --rm --no-deps inspect-vault
-sudo ln -s cert.pem "$STATE/tls/fullchain.pem"
-sudo ln -s key.pem "$STATE/tls/privkey.pem"
-sudo --preserve-env=STATE,RELEASE,BASE_DOMAIN,COMPOSE_PROJECT_NAME,ISOLATED,BIND_IP \
-    env RENEWED_LINEAGE="$STATE/tls" bash deploy/tls.sh
+bash deploy/ci_tls.sh rotate
+export PIN
+PIN=$(openssl x509 -in "$RUNNER_TEMP/test-tls/renewed/fullchain.pem" -pubkey -noout |
+    openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64)
 dc exec -T scheduler sh -c 'cat > /tmp/ca.pem' < "$TEST_CA"
 docker run -d --name smtp --network salon-ci_data --network-alias smtp.salon.test \
     --user 10002:10002 --cap-drop ALL --read-only --tmpfs /tmp \
-    -v "$STATE/tls:/tls:ro" -v "$PWD/deploy/ci_smtp.py:/fake.py:ro" \
+    -v "$STATE/tls/current:/tls:ro" -v "$PWD/deploy/ci_smtp.py:/fake.py:ro" \
     --entrypoint python "salon-backend:$RELEASE" /fake.py
 SSL_CERT_FILE="$TEST_CA" python deploy/watch.py --external
 python -m deploy.ci_https

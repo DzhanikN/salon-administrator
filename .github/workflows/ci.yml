@@ -151,7 +151,7 @@ jobs:
       - name: Production Compose on isolated synthetic data
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y age
+          sudo apt-get install -y age python3-cryptography
           python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.lock
           python -m playwright install chromium --only-shell
           bash deploy/ci.sh
