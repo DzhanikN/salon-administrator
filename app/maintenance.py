@@ -29,7 +29,8 @@ def clean(engine):
         db.execute(text("SELECT public.clean_service()"))
 
 
-def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval=60):
+def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval=60,
+          heartbeat=None):
     errors = 0
 
     def attempt(name, operation, *args, **kwargs):
@@ -54,6 +55,7 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval
     cursor = ""
     with ThreadPoolExecutor(max_workers=4) as pool:
         while not stop.is_set():
+            previous_errors = errors
             now = monotonic()
             if next_cleanup is None or (not once and now >= next_cleanup):
                 next_cleanup = now + cleanup_interval
@@ -72,6 +74,8 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval
                 stop.wait(delay)
                 continue
             errors += sum(pool.map(company, page))
+            if heartbeat and not stop.is_set() and errors == previous_errors:
+                heartbeat()
             if len(page) == 32:
                 cursor = page[-1]
             elif once:
@@ -82,7 +86,7 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval
     return int(bool(errors))
 
 
-def main():
+def main(heartbeat=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -102,7 +106,8 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     engine = build_engine(settings)
     try:
-        return serve(engine, delivery, bots, stop, once=args.once, cleanup_interval=settings.cleanup_interval)
+        return serve(engine, delivery, bots, stop, once=args.once,
+                     cleanup_interval=settings.cleanup_interval, heartbeat=heartbeat)
     finally:
         engine.dispose()
         if rates:
