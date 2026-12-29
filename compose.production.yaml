@@ -4,7 +4,7 @@ x-common: &common
   read_only: true
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
-  tmpfs: [/tmp:mode=1777,noexec,nosuid,size=32m]
+  tmpfs: ["/tmp:mode=1777,noexec,nosuid,size=32m"]
   logging:
     driver: local
     options: {max-size: "10m", max-file: "3"}
@@ -79,6 +79,9 @@ services:
     <<: *runtime
     user: "10001:10001"
     command: [scheduler]
+    environment:
+      <<: *env
+      SSL_CERT_FILE: ${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
     secrets: [app, delivery, otp, vault, channels]
     volumes: [vault:/vault:ro, pulse:/pulse]
     healthcheck:
@@ -136,7 +139,8 @@ services:
 
 networks:
   data: {internal: true}
-  outbound: {internal: ${ISOLATED:-false}}
+  outbound:
+    internal: ${ISOLATED:-false}
   edge: {}
 volumes:
   database:
