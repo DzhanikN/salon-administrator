@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import sys
 import threading
 from contextvars import ContextVar
@@ -22,13 +23,22 @@ class SafeFormatter(logging.Formatter):
                         failed=record.failed)
         elif record.name in {"app.maintenance", "app.modules.bots.adapters",
                              "app.modules.bots.vault", "__main__"}:
-            # События с фиксированными форматами и контролируемыми аргументами.
-            if record.msg in (
-                "Ошибка обслуживания %s", "Ошибка обхода", "Bot vault cleanup required",
-                "Bot reserve failed bucket=%s", "Bot requires manual recovery bucket=%s seconds=%s",
-                "Bot receipt failed bucket=%s attempt=%d pause=%d",
+            # Даже для известных сообщений проверяем аргументы до форматирования.
+            if record.msg in ("Ошибка обхода", "Bot vault cleanup required"):
+                data.update(event=record.msg)
+            elif record.msg == "Ошибка обслуживания %s" and record.args in (
+                ("bookings",), ("alerts",), ("contacts",), ("bots",),
+                ("cleanup",), ("delivery cleanup",), ("register",),
             ):
                 data.update(event=record.getMessage())
+            elif record.msg in (
+                "Bot reserve failed bucket=%s", "Bot requires manual recovery bucket=%s seconds=%s",
+                "Bot receipt failed bucket=%s attempt=%d pause=%d",
+            ) and isinstance(record.args, tuple) and record.args:
+                bucket, *numbers = record.args
+                if (isinstance(bucket, str) and re.fullmatch("[0-9a-f]{64}", bucket)
+                        and all(type(n) is int or n == "unbounded" for n in numbers)):
+                    data.update(event=record.getMessage())
         return json.dumps(data, ensure_ascii=False)
 
 

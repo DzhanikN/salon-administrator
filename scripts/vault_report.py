@@ -53,4 +53,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     raise SystemExit(main())

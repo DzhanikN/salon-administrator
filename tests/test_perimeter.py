@@ -1,6 +1,8 @@
 import json
 import logging
 import secrets
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -79,6 +81,10 @@ def test_errors(env, caplog):
     def number(value: int):
         raise ProviderError(42)
 
+    @app.get("/deny/{status}")
+    def deny(status: int):
+        raise Failure(status, "denied")
+
     @app.get("/busy")
     def busy():
         raise Failure(503, "busy")
@@ -89,6 +95,7 @@ def test_errors(env, caplog):
         for result in results:
             assert result.status_code == 500 and result.json()["code"] == "internal_error"
         for path, status in [("/health/live", 200), ("/"+secret, 404),
+                             ("/deny/401", 401), ("/deny/403", 403),
                              ("/number/"+secret, 422), ("/number/1", 429), ("/busy", 503)]:
             result = client.get(path)
             assert result.status_code == status
@@ -130,3 +137,23 @@ def test_diagnostics(name):
     record = logging.LogRecord(name, logging.ERROR, "", 1, "failed %s", (secret,),
                                (RuntimeError, RuntimeError(secret), None))
     assert secret not in SafeFormatter().format(record)
+
+
+def test_process_logs():
+    # Настраиваем реальные обработчики отдельно от pytest и его caplog.
+    marker = secrets.token_hex()
+    result = subprocess.run([sys.executable, "-c", """
+import logging, sys
+from app.core.observability import configure_logging
+configure_logging()
+marker = sys.stdin.read()
+for name in ("uvicorn.access", "uvicorn.error", "sqlalchemy.engine", "app.maintenance"):
+    try:
+        raise RuntimeError(marker)
+    except RuntimeError:
+        logging.getLogger(name).exception("failed %s", marker)
+raise RuntimeError(marker)
+"""], input=marker, capture_output=True, text=True)
+    assert result.returncode != 0 and marker not in result.stderr + result.stdout
+    lines = [json.loads(line) for line in result.stderr.splitlines()]
+    assert len(lines) == 4 and all(line["event"] == "diagnostic" for line in lines)

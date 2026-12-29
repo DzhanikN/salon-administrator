@@ -90,9 +90,10 @@ class Perimeter:
         finally:
             try:
                 method = scope["method"]
-                access.info("request", extra=dict(
+                log = access.error if failed else access.info
+                log("request", extra=dict(
                     request_id=str(rid), method=method if method in METHODS else "OTHER",
                     route=getattr(scope.get("route"), "path", "unmatched"),
-                    status=status, failed=failed, duration_ms=round((monotonic()-start)*1000, 2)))
+                    status=status, failed=failed, duration_ms=round((monotonic() - start) * 1000, 2)))
             finally:
                 request_id.reset(token)
