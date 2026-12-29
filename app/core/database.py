@@ -4,14 +4,14 @@ from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import DeclarativeBase
 
-from app.core.config import Settings
+from app.core.config import DatabaseSettings
 
 
 class Base(DeclarativeBase):
     pass
 
 
-def build_engine(settings: Settings, *, migration: bool = False, platform: bool = False,
+def build_engine(settings: DatabaseSettings, *, migration: bool = False, platform: bool = False,
                  counter: bool = False) -> Engine:
     url = settings.database_url
     if platform:

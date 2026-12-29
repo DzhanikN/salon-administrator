@@ -162,8 +162,8 @@ def test_atomic_rollback(salon, admin, monkeypatch):
         raise RuntimeError("queue unavailable")
 
     monkeypatch.setattr(api, "enqueue", fail)
-    with pytest.raises(RuntimeError, match="queue unavailable"):
-        request(salon, number)
+    result = request(salon, number)
+    assert result.status_code == 500 and result.json()["code"] == "internal_error"
     with admin.connect() as db:
         assert not db.scalar(text("SELECT count(*) FROM guest_challenge WHERE contact=:n"), {"n": number})
         assert not db.scalar(text("SELECT count(*) FROM delivery_bucket WHERE bucket='sms_platform:all'"))

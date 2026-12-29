@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import PlatformSettings
 from app.core.database import build_engine
 from app.core.migration_config import migration_settings
 from app.modules.access.schemas import Address
@@ -38,9 +39,10 @@ def main():
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise SystemExit("Нужен интерактивный терминал")
     config = migration_settings()
-    if not config.platform_totp_key:
+    key = PlatformSettings().platform_totp_key
+    if not key:
         raise SystemExit("Задайте PLATFORM_TOTP_KEY")
-    cipher = Fernet(config.platform_totp_key.get_secret_value().encode())
+    cipher = Fernet(key.get_secret_value().encode())
     email = Address(email=input("Email: ")).email
     password = getpass("Пароль (15–256 символов): ")
     if password != getpass("Повторите пароль: "):
@@ -52,12 +54,14 @@ def main():
     try:
         with Session(engine) as db, db.begin():
             initialize(db, cipher, email, password, seed, code)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+    except ValueError:
+        raise SystemExit("Ошибка инициализации администратора") from None
     finally:
         engine.dispose()
     print("Администратор создан. Для входа дождитесь следующего кода.")
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     main()

@@ -5,6 +5,10 @@ from fastapi.exceptions import RequestValidationError
 
 from cryptography.fernet import Fernet
 
+from starlette.exceptions import HTTPException
+
+from app.core.observability import configure_logging
+from app.core.perimeter import Perimeter
 from app.core.config import Settings
 from app.core.database import build_engine
 from app.modules.bots import api as bots
@@ -24,10 +28,13 @@ from app.modules.access.security import Failure, failure_response, invalid_input
 from app.modules.delivery.email import TestMailbox
 
 
-def create_app(settings: Settings | None = None, mail: TestMailbox | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, mail: TestMailbox | None = None,
+               *, server_logging: bool = False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        config = settings or Settings()
+        if server_logging:
+            configure_logging()
+        config = app.state.config = settings or Settings()
         app.state.production = config.app_env == "production"
         app.state.base_domain = config.base_domain
         rates = None
@@ -58,6 +65,17 @@ def create_app(settings: Settings | None = None, mail: TestMailbox | None = None
                 app.state.platform.dispose()
 
     app = FastAPI(title="Salon Administrator", version="0.9.0", lifespan=lifespan)
+    app.add_middleware(Perimeter)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        codes = {404: "not_found", 405: "method_not_allowed"}
+        response = failure_response(request, Failure(exc.status_code, codes.get(exc.status_code, "http_error")))
+        for key, value in (exc.headers or {}).items():
+            if key.lower() in {"allow", "retry-after", "www-authenticate"}:
+                response.headers[key] = value
+        return response
+
     app.include_router(bots.router)
     app.add_exception_handler(ProviderError, bots.provider_error)
     app.include_router(router)
@@ -81,4 +99,4 @@ def create_app(settings: Settings | None = None, mail: TestMailbox | None = None
     return app
 
 
-app = create_app()
+app = create_app(server_logging=True)

@@ -164,8 +164,8 @@ def test_rollback(salon, admin, monkeypatch):
 
     monkeypatch.setattr(service, "save", fail)
     for op in ("reschedule", "cancel"):
-        with pytest.raises(RuntimeError, match="rollback"):
-            change(c, v, op, "12:00")
+        result = change(c, v, op, "12:00")
+        assert result.status_code == 500 and result.json()["code"] == "internal_error"
         assert read(c, v).json() == v
         assert counts(admin, c) == [2, 2, 2, 2]
         assert len(reminders(admin, c)) == 2

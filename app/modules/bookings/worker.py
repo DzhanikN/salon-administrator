@@ -5,7 +5,7 @@ import argparse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import WorkerSettings
 from app.core.database import build_engine
 from app.core.domains import normalize_slug
 from app.modules.access.security import clock
@@ -39,9 +39,11 @@ def run(engine, slug: str, limit=100) -> int:
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slug")
-    engine = build_engine(Settings())
+    engine = build_engine(WorkerSettings())
     try:
         run(engine, parser.parse_args().slug)
     finally:

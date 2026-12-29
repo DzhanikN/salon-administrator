@@ -218,8 +218,8 @@ def test_rollback_before_reply(salon, providers, admin, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(flow, "Reply", fail)
-        with pytest.raises(RuntimeError, match="outbox unavailable"):
-            a.post(event)
+        result = a.http.post(a.path, headers=a.headers, json=event)
+        assert result.status_code == 500 and result.json()["code"] == "internal_error"
     assert counts(admin, salon) == [0, 0, 0, 0]
     a.post(event)
     assert counts(admin, salon) == [1, 1, 1, 1]

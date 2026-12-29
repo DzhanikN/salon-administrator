@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from app.core.database import build_engine
+from app.core.config import VaultSettings
 from app.core.migration_config import migration_settings
 from app.modules.access.security import Failure
 from app.modules.bots.vault import Vault
@@ -40,7 +41,8 @@ def report(engine, vault):
 
 def main():
     settings = migration_settings()
-    vault = Vault(settings.bot_vault_dir, settings.bot_vault_key.get_secret_value())
+    config = VaultSettings()
+    vault = Vault(config.bot_vault_dir, config.bot_vault_key.get_secret_value())
     engine = build_engine(settings, migration=True)
     try:
         result = report(engine, vault)

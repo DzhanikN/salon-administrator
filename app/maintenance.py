@@ -9,7 +9,7 @@ from time import monotonic
 
 from sqlalchemy import text
 
-from app.core.config import Settings
+from app.core.config import WorkerSettings
 from app.core.database import build_engine
 from app.modules.bookings import worker as bookings
 from app.modules.bots import worker as notifications
@@ -38,8 +38,8 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval
         try:
             operation(*args, **kwargs)
             return 0
-        except Exception as exc:
-            log.error("Ошибка обслуживания %s (%s)", name, type(exc).__name__)
+        except Exception:
+            log.error("Ошибка обслуживания %s", name)
             return 1
 
     def company(slug):
@@ -65,8 +65,8 @@ def serve(engine, delivery, bots, stop, *, once=False, delay=2, cleanup_interval
                     page = db.scalars(text(
                         "SELECT slug FROM public.active_slugs(:cursor) AS slug ORDER BY slug"
                     ), dict(cursor=cursor)).all()
-            except Exception as exc:
-                log.error("Ошибка обхода (%s)", type(exc).__name__)
+            except Exception:
+                log.error("Ошибка обхода")
                 if once:
                     return 1
                 stop.wait(delay)
@@ -86,7 +86,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    settings = Settings()
+    settings = WorkerSettings()
     if settings.app_env != "production":
         parser.error("Локальная имитация доступна только внутри тестового процесса")
     delivery = Delivery(settings)
@@ -110,4 +110,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     raise SystemExit(main())
