@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!requirements.lock
+!alembic.ini
+!app/**/*.py
+!migrations/**/*.py
+!scripts/vault_report.py
+!deploy/runtime.py
+!deploy/collector.py
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.pem
+**/*.key

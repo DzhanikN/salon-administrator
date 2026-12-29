@@ -32,8 +32,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.lock
           python -m pip check
+          python -m pip install --dry-run --no-index -r requirements-ci.in
+          ruff check --select E9,F63,F7,F82 .
+          ruff check --select E4,E7,E9,F,I,PLW1510 deploy tests/test_deployment.py scripts/https_check.py
+          shellcheck -S error deploy/*.sh
+          python -m pip install --dry-run --no-index --require-hashes -r requirements.lock
 
       - name: Check committed OpenAPI against FastAPI
         run: python -m scripts.openapi
@@ -50,7 +55,7 @@ jobs:
         run: |
           POSTGRES_PASSWORD="$MIGRATION_PASSWORD" docker run -d --name salon-ci-db \
             -e POSTGRES_PASSWORD -e POSTGRES_DB -e POSTGRES_USER="$MIGRATION_USER" \
-            -p "127.0.0.1:$POSTGRES_PORT:5432" postgres:16 \
+            -p "127.0.0.1:$POSTGRES_PORT:5432" postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa \
             -c log_statement=none -c log_min_error_statement=panic -c log_min_messages=panic \
             -c log_parameter_max_length=0 -c log_parameter_max_length_on_error=0
           ready() {
@@ -88,7 +93,7 @@ jobs:
           unset MIGRATION_PASSWORD PLATFORM_PASSWORD
           sudo apt-get update -qq
           sudo apt-get install -y nginx-core
-          python -m pip install playwright
+
           python -m playwright install chromium --only-shell
           python -m scripts.https_check
 
@@ -103,7 +108,7 @@ jobs:
           #!/bin/bash
           exec docker run --rm --network host --user "$(id -u):$(id -g)" -e PGPASSWORD \
             -v "$TMPDIR:$TMPDIR" -v "$PWD/scripts:/work/scripts:ro" -w /work \
-            postgres:16 "$(basename "$0")" "$@"
+            postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa "$(basename "$0")" "$@"
           EOF
             chmod +x "$RUNNER_TEMP/pg-bin/$tool"
           done
@@ -118,3 +123,35 @@ jobs:
       - name: Remove temporary PostgreSQL
         if: always()
         run: docker rm -fv salon-ci-db || true
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.lock
+          pip-audit --strict --disable-pip --no-deps -r requirements-ci.lock
+
+  deployment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Production Compose on isolated synthetic data
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y age python3-cryptography
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.lock
+          python -m playwright install chromium --only-shell
+          bash deploy/ci.sh

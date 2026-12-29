@@ -1,0 +1,179 @@
+name: salon-prod
+x-common: &common
+  restart: unless-stopped
+  read_only: true
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:mode=1777,noexec,nosuid,size=32m"]
+  logging:
+    driver: local
+    options: {max-size: "10m", max-file: "3"}
+
+x-python: &python
+  <<: *common
+  image: salon-backend:${RELEASE:?set RELEASE}
+  pull_policy: never
+  networks: [data]
+  depends_on:
+    db: {condition: service_healthy}
+
+x-runtime: &runtime
+  <<: *python
+  environment: &env
+    BASE_DOMAIN: ${BASE_DOMAIN:?set BASE_DOMAIN}
+    APP_ENV: production
+    POSTGRES_USER: salon_app
+    BOT_VAULT_DIR: /vault
+  networks: [data, outbound]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+  stop_grace_period: 3m
+
+services:
+  db:
+    <<: *common
+    image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+    user: "999:999"
+    environment:
+      POSTGRES_DB: salon
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres
+    secrets: [postgres, app, platform, migration, monitor]
+    command: [postgres, -c, max_connections=100, -c, log_statement=none, -c, log_min_error_statement=panic,
+              -c, log_min_messages=panic, -c, log_parameter_max_length=0, -c, log_parameter_max_length_on_error=0]
+    tmpfs:
+      - /var/run/postgresql:uid=999,gid=999,mode=3775
+      - /tmp:mode=1777
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./deploy/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - ./scripts/init-test-db.sql:/init-roles.sql:ro
+    networks: [data]
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "salon"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *python
+    build: .
+    user: "10003:10003"
+    command: [migrate]
+    secrets: [migration]
+    restart: "no"
+
+  api:
+    <<: *runtime
+    user: "10001:10002"
+    secrets: [app, platform, totp, delivery, otp, vault, channels]
+    volumes: [vault:/vault, socket:/run/salon]
+    healthcheck:
+      test: ["CMD", "python", "-m", "deploy.runtime", "ready"]
+      interval: 10s
+      start_interval: 2s
+      start_period: 20s
+      timeout: 6s
+
+  scheduler:
+    <<: *runtime
+    user: "10001:10001"
+    command: [scheduler]
+    environment:
+      <<: *env
+      SSL_CERT_FILE: ${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+    secrets: [app, delivery, otp, vault, channels]
+    volumes: [vault:/vault:ro, pulse:/pulse]
+    healthcheck:
+      test: ["CMD", "python", "-m", "deploy.runtime", "heartbeat"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 20s
+
+  nginx:
+    <<: *common
+    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    user: "10002:10002"
+    entrypoint: [sh, /start.sh]
+    environment:
+      BASE_DOMAIN: ${BASE_DOMAIN}
+    networks: [edge]
+    ports: ["${BIND_IP:-0.0.0.0}:443:8443"]
+    volumes:
+      - socket:/run/salon:ro
+      - ./deploy/nginx.sh:/start.sh:ro
+      - ./deploy/nginx.conf:/template.conf:ro
+      - ${STATE:?set STATE}/tls:/tls:ro
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 $$(cat /tmp/nginx.pid) && test -S /run/salon/api.sock && nginx -t -q -e /dev/null -c /tmp/nginx.conf"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 20s
+
+  monitor:
+    <<: *python
+    user: "10004:10004"
+    command: [monitor]
+    secrets: [monitor]
+    depends_on:
+      scheduler: {condition: service_started}
+    volumes:
+      - pulse:/pulse:ro
+      - ${STATE}/metrics:/metrics
+    healthcheck:
+      test: ["CMD", "python", "-m", "deploy.runtime", "fresh"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 40s
+
+  inspect-vault:
+    <<: *python
+    profiles: [ops]
+    restart: "no"
+    user: "10001:999"
+    command: [inspect]
+    volumes: [vault:/vault:ro]
+    secrets: [migration, vault]
+
+  bootstrap:
+    <<: *python
+    profiles: [ops]
+    restart: "no"
+    user: "10001:999"
+    command: [bootstrap]
+    secrets: [migration, totp]
+    logging: {driver: none}
+
+  restore-vault:
+    <<: *common
+    image: salon-backend:${RELEASE}
+    profiles: [ops]
+    restart: "no"
+    network_mode: none
+    user: "10001:10001"
+    entrypoint: [tar, --no-same-owner, -C, /vault, -xf, "-"]
+    volumes: [vault:/vault]
+
+networks:
+  data: {internal: true}
+  outbound:
+    internal: ${ISOLATED:-false}
+  edge: {}
+volumes:
+  database:
+  vault:
+  socket:
+  pulse:
+secrets:
+  postgres: {file: "${STATE}/postgres"}
+  migration: {file: "${STATE}/migration"}
+  app: {file: "${STATE}/app"}
+  platform: {file: "${STATE}/platform"}
+  monitor: {file: "${STATE}/monitor"}
+  totp: {file: "${STATE}/totp"}
+  delivery: {file: "${STATE}/delivery"}
+  otp: {file: "${STATE}/otp"}
+  vault: {file: "${STATE}/vault"}
+  channels: {file: "${STATE}/channels"}
