@@ -52,6 +52,7 @@ def confirm(domain, expected):
         address = "127.0.0.1"
     context = ssl.create_default_context()
     deadline = time.monotonic() + 15
+    failure = "timeout"
     while time.monotonic() < deadline:
         conn = http.client.HTTPSConnection(domain, timeout=2, context=context)
         try:
@@ -59,13 +60,20 @@ def confirm(domain, expected):
                 conn.sock = context.wrap_socket(raw, server_hostname=domain)
                 if conn.sock.getpeercert(binary_form=True) == expected:
                     conn.request("GET", "/")
-                    if conn.getresponse().status == 204:
+                    status = conn.getresponse().status
+                    if status == 204:
                         return
-        except (OSError, http.client.HTTPException):
-            pass
+                    failure = f"HTTP {status}"
+                else:
+                    failure = "certificate mismatch"
+        except ssl.SSLCertVerificationError as exc:
+            failure = f"verify {exc.verify_code}"
+        except (OSError, http.client.HTTPException) as exc:
+            failure = type(exc).__name__
         finally:
             conn.close()
         time.sleep(0.25)
+    print(f"TLS probe failed ({failure})", file=sys.stderr)
     raise RuntimeError("HTTPS")
 
 
@@ -99,18 +107,20 @@ def apply(root, source, domain):
         pending.replace(current)
         committed = True
     finally:
-        if not committed and pending.is_symlink():
-            pending.unlink()
+        # После успешного rename сигнал может прийти до присваивания committed.
+        # При отказе записи на диске сначала восстанавливаем include в tmpfs.
+        if not committed and current.resolve() != directory.resolve():
             if selected:
                 select_pair("current")
                 if reloading:
                     reload_nginx(domain, previous.public_bytes(Encoding.DER))
-        if not committed and current.resolve() != directory:
+            pending.unlink(missing_ok=True)
             shutil.rmtree(directory)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(1))
     try:
         apply(Path(os.environ["STATE"]) / "tls", Path(os.environ["RENEWED_LINEAGE"]),
               os.environ["BASE_DOMAIN"].lower())

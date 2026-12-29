@@ -9,7 +9,14 @@ issue() {
     mkdir "$dir"
     openssl req -new -newkey rsa:2048 -nodes -subj '/CN=salon.test' \
         -keyout "$dir/privkey.pem" -out "$dir/req" 2>/dev/null
-    printf 'subjectAltName=%s\n' "$2" > "$dir/extensions"
+    cat > "$dir/extensions" <<EOF
+subjectAltName=$2
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EOF
     openssl x509 -req -in "$dir/req" -days 3 -CA "$TEST_CA" -CAkey "$work/ca.key" \
         -extfile "$dir/extensions" -out "$dir/fullchain.pem" 2>/dev/null
 }
@@ -26,7 +33,7 @@ check_https() {
             -verify_return_error -CAfile "$TEST_CA" </dev/null 2>/dev/null)
         test "$(fingerprint /dev/stdin <<< "$served")" = "$expected"
     done
-    SSL_CERT_FILE="$TEST_CA" python deploy/watch.py --external
+    sudo env SSL_CERT_FILE="$TEST_CA" BASE_DOMAIN="$BASE_DOMAIN" python3 deploy/watch.py --external
 }
 restart_check() {
     dc restart nginx
@@ -44,7 +51,8 @@ both='DNS:salon.test,DNS:*.salon.test'
 if [[ $1 == init ]]; then
     mkdir "$work"
     openssl req -x509 -newkey rsa:2048 -nodes -days 5 -subj '/CN=CI CA' \
-        -addext 'basicConstraints=critical,CA:TRUE' -keyout "$work/ca.key" -out "$TEST_CA" 2>/dev/null
+        -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -addext 'subjectKeyIdentifier=hash' -keyout "$work/ca.key" -out "$TEST_CA" 2>/dev/null
     issue initial "$both"
     rotate initial
     exit 0
@@ -74,3 +82,27 @@ issue nginx-test "$both"
 dc exec -T nginx sh -c 'echo "invalid_test_directive;" >> /tmp/nginx.conf'
 if dc exec -T nginx nginx -t -e /dev/null -c /tmp/nginx.conf; then exit 1; fi
 reject nginx-test
+
+# Доводим смену до реального HUP и успешной HTTPS-пробы. Имитируем отказ
+# атомарного rename на хосте, не добавляя переключателей отказа в production.
+sudo --preserve-env=STATE,BASE_DOMAIN,RELEASE,COMPOSE_PROJECT_NAME,ISOLATED,BIND_IP \
+    env SSL_CERT_FILE="$TEST_CA" flock "$STATE/tls.lock" python3 - "$work/initial" <<'PY'
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from deploy import tls
+
+root = Path(os.environ["STATE"]) / "tls"
+with patch.object(Path, "replace", side_effect=PermissionError) as commit:
+    try:
+        tls.apply(root, Path(sys.argv[1]), os.environ["BASE_DOMAIN"])
+    except PermissionError:
+        commit.assert_called_once_with(root / "current")
+    else:
+        raise AssertionError("Expected commit failure")
+PY
+test "$(sudo readlink "$STATE/tls/current")" = "$good"
+check_https renewed
+restart_check renewed
+echo 'OK TLS rollback after live reload and restart'
