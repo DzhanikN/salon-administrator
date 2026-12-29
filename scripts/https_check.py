@@ -65,12 +65,28 @@ def checks(context, delivery, marker, pin):
     assert status == 500 and headers["X-Request-ID"] == json.loads(body)["request_id"]
     assert marker.encode() not in body
 
+    def receive(ticket):
+        messages = delivery.channels["email"].messages
+        for _ in range(100):
+            if messages:
+                break
+            time.sleep(.02)
+        message = messages[-1]
+        assert ticket == {"challenge_id": str(message.challenge_id)}
+        return message.code.get_secret_value()
+
+    return browser_checks(call, receive, marker, pin, ORIGIN, OTHER)
+
+
+def browser_checks(call, receive, marker, pin, origin, other):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=[
             "--no-proxy-server", "--host-resolver-rules=MAP *.salon.test 127.0.0.1",
             "--ignore-certificate-errors-spki-list=" + pin])
         page = browser.new_page()
-        page.goto(ORIGIN + "/browser")
+        page.route("**/browser", lambda route: route.fulfill(
+            content_type="text/html", body="<!doctype html><title>CI</title>"))
+        page.goto(origin + "/browser")
 
         def fetch(path, method="GET", data=None, headers=None):
             return page.evaluate("""async ([path,method,data,headers]) => {
@@ -81,14 +97,7 @@ def checks(context, delivery, marker, pin):
 
         status, ticket = fetch("challenges", "POST", {"email": "browser@example.org"})
         assert status == 202
-        messages = delivery.channels["email"].messages
-        for _ in range(100):
-            if messages:
-                break
-            time.sleep(.02)
-        message = messages[-1]
-        assert ticket == {"challenge_id": str(message.challenge_id)}
-        code = message.code.get_secret_value()
+        code = receive(ticket)
         status, login = fetch("sessions", "POST", dict(ticket, code=code))
         assert status == 200 and "__Host-client" not in page.evaluate("document.cookie")
         cookie, = page.context.cookies()
@@ -102,11 +111,11 @@ def checks(context, delivery, marker, pin):
         raw = "__Host-client=" + cookie["value"]
         csrf = {"X-CSRF-Token": login["csrf_token"]}
         assert call("/api/v1/client/sessions/current", method="DELETE",
-                    Origin=OTHER, Cookie=raw, **csrf)[0] == 403
-        page.goto(OTHER + "/browser")
-        assert not page.context.cookies(OTHER) and fetch("me")[0] == 401
+                    Origin=other, Cookie=raw, **csrf)[0] == 403
+        page.goto(other + "/browser")
+        assert not page.context.cookies(other) and fetch("me")[0] == 401
         assert call("/api/v1/client/me", sni=IRIS, Cookie=raw)[0] == 401
-        page.goto(ORIGIN + "/browser")
+        page.goto(origin + "/browser")
         assert fetch("sessions/current", "DELETE", headers=csrf)[0] == 204
         assert fetch("me")[0] == 401
         browser.close()

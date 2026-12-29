@@ -146,4 +146,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Production Compose on isolated synthetic data
-        run: bash deploy/ci.sh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y age
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.lock
+          python -m playwright install chromium --only-shell
+          bash deploy/ci.sh

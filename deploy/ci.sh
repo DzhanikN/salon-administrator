@@ -10,6 +10,18 @@ sudo openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=salon.test' \
     -addext 'subjectAltName=DNS:salon.test,DNS:*.salon.test' \
     -keyout "$STATE/tls/key.pem" -out "$STATE/tls/cert.pem" 2>/dev/null
 sudo chown 10002:10002 "$STATE"/tls/{key,cert}.pem
+export TEST_CA="$RUNNER_TEMP/ca.pem" CA_BUNDLE=/tmp/ca.pem
+sudo cp "$STATE/tls/cert.pem" "$TEST_CA"
+export PIN
+PIN=$(openssl x509 -in "$TEST_CA" -pubkey -noout | openssl pkey -pubin -outform DER |
+    openssl dgst -sha256 -binary | openssl base64)
+echo '127.0.0.1 salon.test register.salon.test mint.salon.test iris.salon.test' | sudo tee -a /etc/hosts >/dev/null
+python - <<'PY' | sudo tee "$STATE/channels" >/dev/null
+import json
+import secrets
+print(json.dumps(dict(SMTP_USER="test", SMTP_FROM="test@example.org", SMTP_HOST="smtp.salon.test",
+                      SMTP_PORT="2465", SMTP_PASSWORD=secrets.token_urlsafe())))
+PY
 dc config -q
 dc build migrate
 bash deploy/start.sh
@@ -26,7 +38,65 @@ except PermissionError:
 else:
     raise SystemExit(1)
 PY
-sudo cp "$STATE/tls/cert.pem" "$RUNNER_TEMP/ca.pem"
+
 curl -fsS --noproxy '*' --cacert "$RUNNER_TEMP/ca.pem" --resolve register.salon.test:443:127.0.0.1 \
     https://register.salon.test/health/ready
 dc run --rm --no-deps inspect-vault
+dc cp "$TEST_CA" scheduler:/tmp/ca.pem
+docker run -d --name smtp --network salon-ci_data --network-alias smtp.salon.test \
+    --user 10002:10002 --cap-drop ALL --read-only --tmpfs /tmp \
+    -v "$STATE/tls:/tls:ro" -v "$PWD/deploy/ci_smtp.py:/fake.py:ro" \
+    --entrypoint python "salon-backend:$RELEASE" /fake.py
+SSL_CERT_FILE="$TEST_CA" python deploy/watch.py --external
+python -m deploy.ci_https
+state() { dc exec -T api python - "$1" < deploy/ci_state.py; }
+before=$(state seed)
+test "${#before}" = 64
+dc exec -T api python - <<'PY'
+import socket
+sock = socket.socket(socket.AF_UNIX)
+sock.connect("/run/salon/api.sock")
+sock.sendall(b"GET /health/live HTTP/1.1\r\nHost: mint.salon.test\r\nConnection: close\r\n\r\n")
+assert sock.recv(256).startswith(b"HTTP/1.1 400")
+PY
+if dc run -T --rm --no-deps -e APP_ENV=test scheduler; then exit 1; fi
+dc exec -T db psql -X -U postgres -d salon -v ON_ERROR_STOP=1 <<'SQL'
+SET ROLE salon_monitor;
+DO $$
+BEGIN
+ IF has_any_column_privilege('public.bot_reply','SELECT')
+    OR has_any_column_privilege('public.contact_delivery','SELECT')
+    OR has_any_column_privilege('public.bot_rate','SELECT')
+    OR (telemetry.snapshot() #>> '{queues,bot,uncertain}')::int <> 2
+ THEN RAISE EXCEPTION 'monitor privilege or counts'; END IF;
+END $$;
+SQL
+dc stop monitor
+sudo touch -d '5 minutes ago' "$STATE/metrics/current"
+if sudo env STATE="$STATE" python3 deploy/watch.py --local > "$RUNNER_TEMP/alert"; then exit 1; fi
+grep -F 'ALERT нет свежих данных' "$RUNNER_TEMP/alert"
+dc stop nginx api scheduler db
+dc up --force-recreate -d --wait db
+dc up --force-recreate -d --wait --no-deps api scheduler
+dc up --force-recreate -d --wait --no-deps monitor nginx
+test "$(state restart)" = "$before"
+echo "OK persistent volumes, RLS, appointments, Vault and queues"
+docker rm -f smtp
+export IDENTITY="$RUNNER_TEMP/identity" RECIPIENTS="$RUNNER_TEMP/recipient"
+age-keygen -o "$IDENTITY" 2>/dev/null
+age-keygen -y "$IDENTITY" > "$RECIPIENTS"
+admin() {
+    sudo --preserve-env=STATE,RELEASE,BASE_DOMAIN,COMPOSE_PROJECT_NAME,ISOLATED,BIND_IP,RECIPIENTS,IDENTITY bash "$@"
+}
+admin deploy/backup.sh
+source_dir="$STATE"
+archive=$(sudo find "$STATE/backups" -name manifest.age -printf '%h')
+export STATE="$RUNNER_TEMP/restore" COMPOSE_PROJECT_NAME=drill-ci
+sudo python3 deploy/prepare.py "$STATE"
+sudo chmod 711 "$STATE"
+for key in vault otp delivery totp; do sudo cp -p "$source_dir/$key" "$STATE/$key"; done
+admin deploy/restore.sh "$archive"
+dc up -d --wait --no-deps api scheduler
+sleep 5
+test "$(state restore)" = "$before"
+echo "OK encrypted restore, RLS, appointments, Vault, uncertain not retried"

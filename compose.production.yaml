@@ -137,6 +137,16 @@ services:
     volumes: [vault:/vault:ro]
     secrets: [migration, vault]
 
+  restore-vault:
+    <<: *common
+    image: salon-backend:${RELEASE}
+    profiles: [ops]
+    restart: "no"
+    network_mode: none
+    user: "10001:10001"
+    entrypoint: [tar, --no-same-owner, -C, /vault, -xf, "-"]
+    volumes: [vault:/vault]
+
 networks:
   data: {internal: true}
   outbound:
