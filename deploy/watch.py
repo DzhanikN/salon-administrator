@@ -42,7 +42,10 @@ def probe(domain):
 def local(root, docker_root):
     now = time.time()
     try:
-        warnings = snapshot(json.loads((root / "metrics/current").read_text()), now)
+        path = root / "metrics/current"
+        warnings = snapshot(json.loads(path.read_text()), now)
+        if not 0 <= time.time() - path.stat().st_mtime < 120:
+            warnings = ["нет свежих данных"]
     except (OSError, ValueError, TypeError, KeyError):
         warnings = ["нет свежих данных"]
     try:

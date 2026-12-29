@@ -99,8 +99,12 @@ def main():
     if role in ("fresh", "heartbeat"):
         path = pulse if role == "heartbeat" else Path("/metrics/current")
         return int(not 0 <= time.time() - path.stat().st_mtime < 120)
-    if role in ("migrate", "check", "inspect"):
+    if role in ("migrate", "check", "inspect", "bootstrap"):
         os.environ["MIGRATION_PASSWORD"] = secret("migration")
+        if role == "bootstrap":
+            from app.modules.platform.bootstrap import main as initialize
+            os.environ["PLATFORM_TOTP_KEY"] = secret("totp")
+            return initialize()
         if role == "inspect":
             from scripts.vault_report import main as report
             os.environ.update(BOT_VAULT_KEY=secret("vault"), BOT_VAULT_DIR="/vault")

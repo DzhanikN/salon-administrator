@@ -137,6 +137,15 @@ services:
     volumes: [vault:/vault:ro]
     secrets: [migration, vault]
 
+  bootstrap:
+    <<: *python
+    profiles: [ops]
+    restart: "no"
+    user: "10001:999"
+    command: [bootstrap]
+    secrets: [migration, totp]
+    logging: {driver: none}
+
   restore-vault:
     <<: *common
     image: salon-backend:${RELEASE}

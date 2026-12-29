@@ -1,7 +1,9 @@
 """Снимок обновляется атомарно только после успешного чтения."""
 import json
+import signal
 import time
 from pathlib import Path
+from threading import Event
 
 import psycopg
 
@@ -16,11 +18,13 @@ def sample(password, pulse):
 
 
 def collect(password, pulse):
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
     temporary = Path("/metrics/next")
-    while True:
+    while not stop.is_set():
         try:
             temporary.write_text(json.dumps(sample(password, pulse)))
             temporary.replace("/metrics/current")
         except Exception:
             print("ALERT нет свежих данных")
-        time.sleep(20)
+        stop.wait(20)

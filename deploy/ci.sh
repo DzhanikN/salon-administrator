@@ -87,10 +87,18 @@ dc stop monitor
 sudo touch -d '5 minutes ago' "$STATE/metrics/current"
 if sudo env STATE="$STATE" python3 deploy/watch.py --local > "$RUNNER_TEMP/alert"; then exit 1; fi
 grep -F 'ALERT нет свежих данных' "$RUNNER_TEMP/alert"
-dc stop nginx api scheduler db
+dc stop db
+test "$(curl --noproxy '*' -sS --cacert "$TEST_CA" -o /dev/null -w '%{http_code}' https://register.salon.test/health/ready)" = 503
+dc up -d --wait db
+curl --noproxy '*' -fsS --cacert "$TEST_CA" https://register.salon.test/health/ready
+echo "OK database failure 503 and recovery"
+dc stop nginx api scheduler
+dc stop db
 dc up --force-recreate -d --wait db
 dc up --force-recreate -d --wait --no-deps api scheduler
 dc up --force-recreate -d --wait --no-deps monitor nginx
+sudo env STATE="$STATE" python3 deploy/watch.py --local > "$RUNNER_TEMP/recovered" || test "$?" = 1
+grep -F 'ALERT bot.uncertain' "$RUNNER_TEMP/recovered"
 test "$(state restart)" = "$before"
 echo "OK persistent volumes, RLS, appointments, Vault and queues"
 docker rm -f smtp
