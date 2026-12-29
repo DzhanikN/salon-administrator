@@ -53,7 +53,9 @@ def confirm(domain, expected):
     context = ssl.create_default_context()
     deadline = time.monotonic() + 15
     failure = "timeout"
+    consecutive = 0
     while time.monotonic() < deadline:
+        matched = False
         conn = http.client.HTTPSConnection(domain, timeout=2, context=context)
         try:
             with socket.create_connection((address, 443), timeout=2) as raw:
@@ -61,8 +63,7 @@ def confirm(domain, expected):
                 if conn.sock.getpeercert(binary_form=True) == expected:
                     conn.request("GET", "/")
                     status = conn.getresponse().status
-                    if status == 204:
-                        return
+                    matched = status == 204
                     failure = f"HTTP {status}"
                 else:
                     failure = "certificate mismatch"
@@ -72,6 +73,10 @@ def confirm(domain, expected):
             failure = type(exc).__name__
         finally:
             conn.close()
+        # После HUP старые и новые процессы ненадолго принимают соединения вместе.
+        consecutive = consecutive + 1 if matched else 0
+        if consecutive == 5:
+            return
         time.sleep(0.25)
     print(f"TLS probe failed ({failure})", file=sys.stderr)
     raise RuntimeError("HTTPS")

@@ -30,8 +30,10 @@ check_https() {
     expected=$(fingerprint "$work/$1/fullchain.pem")
     for host in salon.test register.salon.test; do
         served=$(openssl s_client -connect 127.0.0.1:443 -servername "$host" -verify_hostname "$host" \
-            -verify_return_error -CAfile "$TEST_CA" </dev/null 2>/dev/null)
-        test "$(fingerprint /dev/stdin <<< "$served")" = "$expected"
+            -verify_return_error -CAfile "$TEST_CA" </dev/null 2>/dev/null) ||
+            { echo "TLS handshake failed ($1)"; exit 1; }
+        test "$(fingerprint /dev/stdin <<< "$served")" = "$expected" ||
+            { echo "TLS fingerprint mismatch ($1)"; exit 1; }
     done
     sudo env SSL_CERT_FILE="$TEST_CA" BASE_DOMAIN="$BASE_DOMAIN" python3 deploy/watch.py --external
 }
