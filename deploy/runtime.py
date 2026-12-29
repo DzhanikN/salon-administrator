@@ -18,6 +18,7 @@ def secret(name):
 
 def configure(role):
     from cryptography.fernet import Fernet
+
     from app.core.config import Settings, WorkerSettings
     from app.core.database import build_engine
     from app.modules.delivery.queue import Delivery
@@ -57,6 +58,7 @@ def configure(role):
 
 def serve_api(cfg):
     import uvicorn
+
     from app.main import create_app
 
     path = Path(cfg.proxy_socket)

@@ -6,7 +6,7 @@ dc() { docker compose -f compose.production.yaml "$@"; }
 trap 'dc ps -a; dc logs --tail 8 scheduler monitor api migrate nginx' ERR
 sudo python3 deploy/prepare.py "$STATE"
 sudo chmod 711 "$STATE"
-sudo openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=salon.test' \
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj '/CN=salon.test' \
     -addext 'subjectAltName=DNS:salon.test,DNS:*.salon.test' \
     -keyout "$STATE/tls/key.pem" -out "$STATE/tls/cert.pem" 2>/dev/null
 sudo chown 10002:10002 "$STATE"/tls/{key,cert}.pem
@@ -28,7 +28,15 @@ bash deploy/start.sh
 dc ps
 dc exec -T api id
 dc exec -T nginx id
-dc exec -T api stat -c '%u %g %a' /run/salon /run/salon/api.sock
+test "$(dc exec -T api id -u)" = 10001
+test "$(dc exec -T nginx id -u)" = 10002
+test "$(dc exec -T nginx id -g)" = 10002
+test "$(dc exec -T api stat -c '%u %g %a' /run/salon)" = '10001 10002 750'
+test "$(dc exec -T api stat -c '%u %g %a' /run/salon/api.sock)" = '10001 10002 660'
+for service in scheduler monitor db; do
+    mounts=$(docker inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$(dc ps -q "$service")")
+    [[ "$mounts" != *"/run/salon"* ]]
+done
 dc exec -T --user 12000:12000 api python - <<'PY'
 import socket
 try:
@@ -42,7 +50,11 @@ PY
 curl -fsS --noproxy '*' --cacert "$RUNNER_TEMP/ca.pem" --resolve register.salon.test:443:127.0.0.1 \
     https://register.salon.test/health/ready
 dc run --rm --no-deps inspect-vault
-dc cp "$TEST_CA" scheduler:/tmp/ca.pem
+sudo ln -s cert.pem "$STATE/tls/fullchain.pem"
+sudo ln -s key.pem "$STATE/tls/privkey.pem"
+sudo --preserve-env=STATE,RELEASE,BASE_DOMAIN,COMPOSE_PROJECT_NAME,ISOLATED,BIND_IP \
+    env RENEWED_LINEAGE="$STATE/tls" bash deploy/tls.sh
+dc exec -T scheduler sh -c 'cat > /tmp/ca.pem' < "$TEST_CA"
 docker run -d --name smtp --network salon-ci_data --network-alias smtp.salon.test \
     --user 10002:10002 --cap-drop ALL --read-only --tmpfs /tmp \
     -v "$STATE/tls:/tls:ro" -v "$PWD/deploy/ci_smtp.py:/fake.py:ro" \

@@ -22,8 +22,14 @@ while True:
                 conn.sendall(b"235 OK\r\n")
             elif verb == b"DATA":
                 conn.sendall(b"354 go\r\n")
-                raw = b"".join(iter(stream.readline, b".\r\n"))
-                body = email.message_from_bytes(raw, policy=email.policy.default).get_content()
+                raw = bytearray()
+                for part in stream:
+                    if part == b".\r\n":
+                        break
+                    raw.extend(part)
+                else:
+                    break
+                body = email.message_from_bytes(bytes(raw), policy=email.policy.default).get_content()
                 match = re.search(r"#\w+=([^\s]+)|Код подтверждения: (\d+)", body)
                 number += 1
                 path = Path("/tmp/next")

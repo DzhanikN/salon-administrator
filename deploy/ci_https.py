@@ -10,7 +10,7 @@ import httpx
 from pydantic import SecretStr
 
 from scripts.frontend_demo import API, SALONS, command, prepare, storefront
-from scripts.https_check import MINT, IRIS, browser_checks
+from scripts.https_check import IRIS, MINT, browser_checks
 
 
 class Mail:
@@ -20,7 +20,7 @@ class Mail:
         self.number += 1
         for _ in range(60):
             result = subprocess.run(["docker", "exec", "smtp", "cat", f"/tmp/mail{self.number}"],
-                                    capture_output=True, text=True)
+                                    check=False, capture_output=True, text=True)
             if result.returncode == 0:
                 return result.stdout
             time.sleep(.25)

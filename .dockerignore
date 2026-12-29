@@ -2,13 +2,9 @@
 !Dockerfile
 !requirements.lock
 !alembic.ini
-!app/
 !app/**/*.py
-!migrations/
 !migrations/**/*.py
-!scripts/
 !scripts/vault_report.py
-!deploy/
 !deploy/runtime.py
 !deploy/collector.py
 **/__pycache__/

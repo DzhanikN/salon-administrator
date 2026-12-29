@@ -36,6 +36,9 @@ jobs:
           python -m pip check
           python -m pip install --dry-run --no-index -r requirements-ci.in
           ruff check --select E9,F63,F7,F82 .
+          ruff check --select E4,E7,E9,F,I,PLW1510 deploy tests/test_deployment.py scripts/https_check.py
+          shellcheck -S error deploy/*.sh
+          python -m pip install --dry-run --no-index --require-hashes -r requirements.lock
 
       - name: Check committed OpenAPI against FastAPI
         run: python -m scripts.openapi
