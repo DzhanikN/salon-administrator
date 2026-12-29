@@ -239,8 +239,8 @@ def test_rollback_and_late_confirmation(salon, admin, monkeypatch):
             raise RuntimeError("rollback")
 
         patch.setattr(service, "save", fail)
-        with pytest.raises(RuntimeError, match="rollback"):
-            book(c, c.second)
+        result = book(c, c.second)
+        assert result.status_code == 500 and result.json()["code"] == "internal_error"
     assert counts(admin, c) == [1, 1, 1, 1]
     result, released = parallel(lambda: confirm(c, visit), lambda: worker.run(engine, c.slug))
     assert result.json()["code"] == "appointment_expired"

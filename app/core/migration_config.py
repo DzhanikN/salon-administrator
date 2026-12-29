@@ -1,10 +1,12 @@
-import os
+from pydantic import Field, SecretStr
 
-from app.core.config import Settings
+from app.core.config import DatabaseSettings
 
 
-def migration_settings() -> Settings:
-    return Settings(
-        postgres_user=os.getenv("MIGRATION_USER", "salon_migrator"),
-        postgres_password=os.environ["MIGRATION_PASSWORD"],
-    )
+class MigrationSettings(DatabaseSettings):
+    postgres_user: str = Field("salon_migrator", validation_alias="MIGRATION_USER", min_length=1)
+    postgres_password: SecretStr = Field(validation_alias="MIGRATION_PASSWORD", min_length=1)
+
+
+def migration_settings() -> MigrationSettings:
+    return MigrationSettings()

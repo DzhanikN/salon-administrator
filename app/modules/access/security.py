@@ -1,7 +1,6 @@
 import hashlib
 import secrets
 from datetime import datetime, timezone
-from uuid import uuid4
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerificationError
@@ -41,7 +40,7 @@ class Failure(Exception):
 def failure_response(request: Request, exc: Failure) -> JSONResponse:
     message = ("SMS недоступны. Попробуйте email." if exc.code in ("sms_limit", "sms_unavailable")
                else "Запрос отклонён")
-    error = Error(code=exc.code, message=message, request_id=uuid4())
+    error = Error(code=exc.code, message=message, request_id=request.state.request_id)
     headers = {"Cache-Control": "no-store"}
     if exc.status == 503:
         headers["Retry-After"] = "1"
@@ -80,7 +79,7 @@ def field_errors(request: Request, exc: RequestValidationError) -> list[FieldErr
 
 
 async def invalid_input(request: Request, exc: RequestValidationError) -> JSONResponse:
-    error = Error(code="invalid_input", message="Запрос отклонён", request_id=uuid4(),
+    error = Error(code="invalid_input", message="Запрос отклонён", request_id=request.state.request_id,
                   details=field_errors(request, exc))
     return JSONResponse(error.model_dump(mode="json"), status_code=422,
                         headers={"Cache-Control": "no-store"})

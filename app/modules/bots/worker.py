@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import WorkerSettings
 from app.core.database import build_engine
 from app.core.domains import normalize_slug
 from app.modules.access.security import Failure, clock
@@ -255,7 +255,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slug")
     args = parser.parse_args()
-    settings = Settings()
+    settings = WorkerSettings()
     if settings.app_env != "production" or not settings.bot_vault_dir or not settings.bot_vault_key:
         parser.error("Нужны production и настроенное хранилище ботов")
     vault = Vault(settings.bot_vault_dir, settings.bot_vault_key.get_secret_value())
@@ -270,4 +270,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     main()

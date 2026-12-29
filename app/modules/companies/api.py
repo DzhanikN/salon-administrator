@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -43,7 +43,7 @@ class CompanyNotFound(Exception):
 
 
 async def not_found(request: Request, exc: CompanyNotFound) -> JSONResponse:
-    error = Error(code="not_found", message="Профиль не найден", request_id=uuid4())
+    error = Error(code="not_found", message="Профиль не найден", request_id=request.state.request_id)
     return JSONResponse(error.model_dump(mode="json", exclude_none=True), status_code=404)
 
 

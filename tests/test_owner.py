@@ -107,8 +107,8 @@ def test_rollback_allows_retry(client, admin, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(registration, "start_trial", fail)
-        with pytest.raises(RuntimeError, match="injected"):
-            confirm(client, body)
+        result = confirm(client, body)
+        assert result.status_code == 500 and result.json()["code"] == "internal_error"
     with admin.begin() as conn:
         assert not conn.scalar(text("SELECT id FROM company WHERE slug=:s"), {"s": body["slug"]})
         assert conn.scalar(text("SELECT used_at IS NULL FROM registration WHERE email=:e"), {"e": email})

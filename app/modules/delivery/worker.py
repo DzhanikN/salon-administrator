@@ -9,7 +9,7 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import WorkerSettings
 from app.core.database import build_engine
 from app.core.domains import normalize_slug, slug_from_host
 from app.modules.access.models import Member, Registration
@@ -190,7 +190,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slug", help="Поддомен компании или register")
     args = parser.parse_args()
-    settings = Settings()
+    settings = WorkerSettings()
     delivery = Delivery(settings)
     if delivery.local:
         parser.error("В test/development работает только внутрипроцессная имитация")
@@ -202,4 +202,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from app.core.observability import configure_logging
+    configure_logging()
     main()
